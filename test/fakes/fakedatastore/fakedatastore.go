@@ -431,6 +431,20 @@ func (s *DataStore) FetchCAJournal(ctx context.Context, activeX509AuthorityID st
 	return s.ds.FetchCAJournal(ctx, activeX509AuthorityID)
 }
 
+func (s *DataStore) FetchNamedCAJournal(ctx context.Context, journalID string) (*datastore.CAJournal, error) {
+	if err := s.getNextError(); err != nil {
+		return nil, err
+	}
+	return s.ds.FetchNamedCAJournal(ctx, journalID)
+}
+
+func (s *DataStore) SetNamedCAJournal(ctx context.Context, journalID string, caJournal *datastore.CAJournal, expectedData []byte) error {
+	if err := s.getNextError(); err != nil {
+		return err
+	}
+	return s.ds.SetNamedCAJournal(ctx, journalID, caJournal, expectedData)
+}
+
 func (s *DataStore) ListCAJournalsForTesting(ctx context.Context) ([]*datastore.CAJournal, error) {
 	if err := s.getNextError(); err != nil {
 		return nil, err

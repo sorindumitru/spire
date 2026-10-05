@@ -393,18 +393,96 @@ func (x *WITKeyEntry) GetAuthorityId() string {
 	return ""
 }
 
+// KeyClaim is held by a server instance while it prepares the key of a slot
+// in a journal that is shared with other instances (see the ca_key_slots
+// server configurable). The other instances wait for the claim to be released
+// or to expire instead of generating the key themselves, since they would be
+// replacing each other's key in the KeyManager.
+type KeyClaim struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The kind of key that is being prepared (e.g. "x509-CA").
+	Kind string `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
+	// Which slot the key is being prepared for.
+	SlotId string `protobuf:"bytes,2,opt,name=slot_id,json=slotId,proto3" json:"slot_id,omitempty"`
+	// Identifies the server instance that holds the claim.
+	Owner string `protobuf:"bytes,3,opt,name=owner,proto3" json:"owner,omitempty"`
+	// When the claim expires (unix epoch in seconds)
+	ExpiresAt     int64 `protobuf:"varint,4,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *KeyClaim) Reset() {
+	*x = KeyClaim{}
+	mi := &file_private_server_journal_journal_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *KeyClaim) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*KeyClaim) ProtoMessage() {}
+
+func (x *KeyClaim) ProtoReflect() protoreflect.Message {
+	mi := &file_private_server_journal_journal_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use KeyClaim.ProtoReflect.Descriptor instead.
+func (*KeyClaim) Descriptor() ([]byte, []int) {
+	return file_private_server_journal_journal_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *KeyClaim) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *KeyClaim) GetSlotId() string {
+	if x != nil {
+		return x.SlotId
+	}
+	return ""
+}
+
+func (x *KeyClaim) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+func (x *KeyClaim) GetExpiresAt() int64 {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return 0
+}
+
 type Entries struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	X509CAs       []*X509CAEntry         `protobuf:"bytes,1,rep,name=x509CAs,proto3" json:"x509CAs,omitempty"`
 	JwtKeys       []*JWTKeyEntry         `protobuf:"bytes,2,rep,name=jwtKeys,proto3" json:"jwtKeys,omitempty"`
 	WitKeys       []*WITKeyEntry         `protobuf:"bytes,3,rep,name=witKeys,proto3" json:"witKeys,omitempty"`
+	Claims        []*KeyClaim            `protobuf:"bytes,4,rep,name=claims,proto3" json:"claims,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Entries) Reset() {
 	*x = Entries{}
-	mi := &file_private_server_journal_journal_proto_msgTypes[3]
+	mi := &file_private_server_journal_journal_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -416,7 +494,7 @@ func (x *Entries) String() string {
 func (*Entries) ProtoMessage() {}
 
 func (x *Entries) ProtoReflect() protoreflect.Message {
-	mi := &file_private_server_journal_journal_proto_msgTypes[3]
+	mi := &file_private_server_journal_journal_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -429,7 +507,7 @@ func (x *Entries) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Entries.ProtoReflect.Descriptor instead.
 func (*Entries) Descriptor() ([]byte, []int) {
-	return file_private_server_journal_journal_proto_rawDescGZIP(), []int{3}
+	return file_private_server_journal_journal_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *Entries) GetX509CAs() []*X509CAEntry {
@@ -449,6 +527,13 @@ func (x *Entries) GetJwtKeys() []*JWTKeyEntry {
 func (x *Entries) GetWitKeys() []*WITKeyEntry {
 	if x != nil {
 		return x.WitKeys
+	}
+	return nil
+}
+
+func (x *Entries) GetClaims() []*KeyClaim {
+	if x != nil {
+		return x.Claims
 	}
 	return nil
 }
@@ -485,11 +570,18 @@ const file_private_server_journal_journal_proto_rawDesc = "" +
 	"\n" +
 	"public_key\x18\x05 \x01(\fR\tpublicKey\x12\x1f\n" +
 	"\x06status\x18\x06 \x01(\x0e2\a.StatusR\x06status\x12!\n" +
-	"\fauthority_id\x18\a \x01(\tR\vauthorityId\"\x81\x01\n" +
+	"\fauthority_id\x18\a \x01(\tR\vauthorityId\"l\n" +
+	"\bKeyClaim\x12\x12\n" +
+	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x17\n" +
+	"\aslot_id\x18\x02 \x01(\tR\x06slotId\x12\x14\n" +
+	"\x05owner\x18\x03 \x01(\tR\x05owner\x12\x1d\n" +
+	"\n" +
+	"expires_at\x18\x04 \x01(\x03R\texpiresAt\"\xa4\x01\n" +
 	"\aEntries\x12&\n" +
 	"\ax509CAs\x18\x01 \x03(\v2\f.X509CAEntryR\ax509CAs\x12&\n" +
 	"\ajwtKeys\x18\x02 \x03(\v2\f.JWTKeyEntryR\ajwtKeys\x12&\n" +
-	"\awitKeys\x18\x03 \x03(\v2\f.WITKeyEntryR\awitKeys*8\n" +
+	"\awitKeys\x18\x03 \x03(\v2\f.WITKeyEntryR\awitKeys\x12!\n" +
+	"\x06claims\x18\x04 \x03(\v2\t.KeyClaimR\x06claims*8\n" +
 	"\x06Status\x12\v\n" +
 	"\aUNKNOWN\x10\x00\x12\f\n" +
 	"\bPREPARED\x10\x02\x12\n" +
@@ -510,13 +602,14 @@ func file_private_server_journal_journal_proto_rawDescGZIP() []byte {
 }
 
 var file_private_server_journal_journal_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_private_server_journal_journal_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_private_server_journal_journal_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_private_server_journal_journal_proto_goTypes = []any{
 	(Status)(0),         // 0: Status
 	(*X509CAEntry)(nil), // 1: X509CAEntry
 	(*JWTKeyEntry)(nil), // 2: JWTKeyEntry
 	(*WITKeyEntry)(nil), // 3: WITKeyEntry
-	(*Entries)(nil),     // 4: Entries
+	(*KeyClaim)(nil),    // 4: KeyClaim
+	(*Entries)(nil),     // 5: Entries
 }
 var file_private_server_journal_journal_proto_depIdxs = []int32{
 	0, // 0: X509CAEntry.status:type_name -> Status
@@ -525,11 +618,12 @@ var file_private_server_journal_journal_proto_depIdxs = []int32{
 	1, // 3: Entries.x509CAs:type_name -> X509CAEntry
 	2, // 4: Entries.jwtKeys:type_name -> JWTKeyEntry
 	3, // 5: Entries.witKeys:type_name -> WITKeyEntry
-	6, // [6:6] is the sub-list for method output_type
-	6, // [6:6] is the sub-list for method input_type
-	6, // [6:6] is the sub-list for extension type_name
-	6, // [6:6] is the sub-list for extension extendee
-	0, // [0:6] is the sub-list for field type_name
+	4, // 6: Entries.claims:type_name -> KeyClaim
+	7, // [7:7] is the sub-list for method output_type
+	7, // [7:7] is the sub-list for method input_type
+	7, // [7:7] is the sub-list for extension type_name
+	7, // [7:7] is the sub-list for extension extendee
+	0, // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_private_server_journal_journal_proto_init() }
@@ -543,7 +637,7 @@ func file_private_server_journal_journal_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_private_server_journal_journal_proto_rawDesc), len(file_private_server_journal_journal_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   4,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

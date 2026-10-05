@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,7 +57,11 @@ const (
 	defaultLogLevel   = "INFO"
 )
 
-var defaultRateLimit = true
+var (
+	defaultRateLimit = true
+
+	caKeySlotsPrefixRE = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+)
 
 // Config contains all available configurables, arranged by section
 type Config struct {
@@ -77,6 +82,8 @@ type serverConfig struct {
 	AuditLogExcludeAgentSync     bool                 `hcl:"audit_log_exclude_agent_sync" yaml:"audit_log_exclude_agent_sync"`
 	BindAddress                  string               `hcl:"bind_address" yaml:"bind_address"`
 	BindPort                     int                  `hcl:"bind_port" yaml:"bind_port"`
+	CAKeySlots                   int                  `hcl:"ca_key_slots" yaml:"ca_key_slots"`
+	CAKeySlotsPrefix             string               `hcl:"ca_key_slots_prefix" yaml:"ca_key_slots_prefix"`
 	CAKeyType                    string               `hcl:"ca_key_type" yaml:"ca_key_type"`
 	CASubject                    *caSubjectConfig     `hcl:"ca_subject" yaml:"ca_subject"`
 	CATTL                        string               `hcl:"ca_ttl" yaml:"ca_ttl"`
@@ -718,6 +725,21 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 			}).Warn(message)
 		}
 	}
+
+	if c.Server.CAKeySlots < 0 {
+		return nil, fmt.Errorf("ca_key_slots must be >= 0")
+	}
+	sc.CAKeySlots = c.Server.CAKeySlots
+
+	if c.Server.CAKeySlotsPrefix != "" {
+		if c.Server.CAKeySlots == 0 {
+			return nil, errors.New("ca_key_slots_prefix requires ca_key_slots to be set")
+		}
+		if !caKeySlotsPrefixRE.MatchString(c.Server.CAKeySlotsPrefix) {
+			return nil, errors.New("ca_key_slots_prefix must only contain letters, numbers, underscores, and dashes")
+		}
+	}
+	sc.CAKeySlotsPrefix = c.Server.CAKeySlotsPrefix
 
 	if c.Server.CAKeyType != "" {
 		keyType, err := keymanager.KeyTypeFromString(c.Server.CAKeyType)

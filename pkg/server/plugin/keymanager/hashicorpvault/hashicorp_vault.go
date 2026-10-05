@@ -71,6 +71,9 @@ type Plugin struct {
 	serverID string
 	mu       sync.RWMutex
 	entries  map[string]keyEntry
+	// entriesGeneration counts the changes this plugin made to entries by
+	// loading or generating keys. Callers must hold mu.
+	entriesGeneration uint64
 
 	authMethod vault.AuthMethod
 	cc         *vault.ClientConfig
@@ -295,6 +298,7 @@ func (p *Plugin) GenerateKey(ctx context.Context, req *keymanagerv1.GenerateKeyR
 	}
 
 	p.setKeyEntry(spireKeyID, *newKeyEntry)
+	p.entriesGeneration++
 
 	return &keymanagerv1.GenerateKeyResponse{
 		PublicKey: newKeyEntry.PublicKey,
@@ -338,22 +342,110 @@ func (p *Plugin) SignData(ctx context.Context, req *keymanagerv1.SignDataRequest
 	}, nil
 }
 
-func (p *Plugin) GetPublicKey(_ context.Context, req *keymanagerv1.GetPublicKeyRequest) (*keymanagerv1.GetPublicKeyResponse, error) {
+// GetPublicKey returns the public key of the key with the given SPIRE key ID.
+//
+// The key is looked up in Vault rather than only in the keys this plugin
+// loaded or generated: servers that share a key identifier share their keys,
+// so another server may have generated the key, or generated a new one under
+// the same SPIRE key ID, after this plugin loaded its keys.
+func (p *Plugin) GetPublicKey(ctx context.Context, req *keymanagerv1.GetPublicKeyRequest) (*keymanagerv1.GetPublicKeyResponse, error) {
 	if req.KeyId == "" {
 		return nil, status.Error(codes.InvalidArgument, "key id is required")
 	}
 
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
-	entry, ok := p.entries[req.KeyId]
-	if !ok {
+	entry, ok, err := p.refreshKeyEntry(ctx, req.KeyId)
+	switch {
+	case err != nil:
+		return nil, err
+	case !ok:
 		return nil, status.Errorf(codes.NotFound, "key %q not found", req.KeyId)
 	}
 
 	return &keymanagerv1.GetPublicKeyResponse{
 		PublicKey: entry.PublicKey,
 	}, nil
+}
+
+// refreshKeyEntry updates the entry of the given SPIRE key ID with the newest
+// key that Vault has for it, and returns it. If Vault cannot be reached, the
+// entry that is already loaded, if any, is returned.
+func (p *Plugin) refreshKeyEntry(ctx context.Context, keyID string) (keyEntry, bool, error) {
+	p.mu.RLock()
+	generation := p.entriesGeneration
+	loaded, hasLoaded := p.entries[keyID]
+	p.mu.RUnlock()
+
+	newest, err := p.fetchNewestKeyEntry(ctx, keyID)
+	if err != nil {
+		if hasLoaded {
+			p.logger.Warn("Failed to look up key in Vault, using the key that is already loaded", telemetry.KeyID, keyID, telemetry.Error, err.Error())
+			return loaded, true, nil
+		}
+		return keyEntry{}, false, err
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.entriesGeneration != generation {
+		// This plugin loaded or generated keys in the meantime, so what it
+		// has is at least as recent as what was fetched.
+		loaded, hasLoaded = p.entries[keyID]
+		return loaded, hasLoaded, nil
+	}
+
+	if newest == nil {
+		delete(p.entries, keyID)
+		return keyEntry{}, false, nil
+	}
+
+	if !hasLoaded || loaded.KeyName != newest.KeyName {
+		p.logger.Debug("Key loaded", telemetry.KeyID, keyID, telemetry.KeyName, newest.KeyName, telemetry.KeyType, newest.PublicKey.Type)
+	}
+	p.entries[keyID] = *newest
+	return *newest, true, nil
+}
+
+// fetchNewestKeyEntry returns the most recently created key that Vault has for
+// the given SPIRE key ID, or nil if it has none.
+func (p *Plugin) fetchNewestKeyEntry(ctx context.Context, keyID string) (*keyEntry, error) {
+	vc, err := p.getOrInitVaultClient()
+	if err != nil {
+		return nil, err
+	}
+
+	vaultEntries, err := vc.GetKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		newest             *keyEntry
+		newestCreationTime time.Time
+	)
+	for _, ve := range vaultEntries {
+		if spireKeyID, ok := spireKeyIDFromKeyName(ve.KeyName, p.serverID); !ok || spireKeyID != keyID {
+			continue
+		}
+
+		ke, ok, err := getKeyEntry(ve, p.serverID)
+		switch {
+		case err != nil:
+			return nil, err
+		case !ok:
+			continue
+		}
+
+		creationTime, err := parseKeyCreationTime(ve.KeyData)
+		if err != nil {
+			return nil, err
+		}
+
+		if newest == nil || creationTime.After(newestCreationTime) {
+			newest, newestCreationTime = ke, creationTime
+		}
+	}
+	return newest, nil
 }
 
 func (p *Plugin) GetPublicKeys(context.Context, *keymanagerv1.GetPublicKeysRequest) (*keymanagerv1.GetPublicKeysResponse, error) {
@@ -519,6 +611,7 @@ func (p *Plugin) setCache(vaultEntries []*vault.KeyEntry) error {
 	}
 
 	p.entries = make(map[string]keyEntry)
+	p.entriesGeneration++
 	candidates := make(map[string]candidate, len(vaultEntries))
 
 	for _, ve := range vaultEntries {

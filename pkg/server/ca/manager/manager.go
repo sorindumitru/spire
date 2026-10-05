@@ -8,10 +8,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"math/big"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/andres-erbsen/clock"
+	"github.com/gofrs/uuid/v5"
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire/pkg/common/backoff"
@@ -30,6 +33,7 @@ import (
 	"github.com/spiffe/spire/proto/spire/common"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -91,6 +95,10 @@ type Config struct {
 	Log             logrus.FieldLogger
 	Metrics         telemetry.Metrics
 	Clock           clock.Clock
+	CAKeySlots      int
+	// CAKeySlotsPrefix is an optional label included in the KeyManager key
+	// IDs when CAKeySlots > 0.
+	CAKeySlotsPrefix string
 }
 
 type Manager struct {
@@ -114,6 +122,18 @@ type Manager struct {
 	witKeyMutex   sync.RWMutex
 
 	journal *Journal
+
+	// pool is the shared key pool slot this instance was assigned to. Only
+	// set when CAKeySlots > 0.
+	pool keyPool
+
+	// instanceID identifies this instance in the claims it makes in the
+	// journal it shares with the other instances of the key pool slot.
+	instanceID string
+
+	// slotLoader loads slots from journal entries written by other
+	// instances sharing the key pool slot.
+	slotLoader *SlotLoader
 
 	// Used to log a warning only once when the UpstreamAuthority does not support JWT-SVIDs.
 	jwtUnimplementedWarnOnce sync.Once
@@ -152,13 +172,31 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 		m.upstreamPluginName = upstreamAuthority.Name()
 	}
 
+	if c.CAKeySlots > 0 {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(c.CAKeySlots)))
+		if err != nil {
+			return nil, fmt.Errorf("failed to pick pool slot: %w", err)
+		}
+		m.pool = keyPool{prefix: c.CAKeySlotsPrefix, slot: int(n.Int64()) + 1}
+
+		instanceID, err := uuid.NewV4()
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate instance ID: %w", err)
+		}
+		m.instanceID = instanceID.String()
+		c.Log.WithField("pool_slot", m.pool.slot).Info("Assigned to shared key pool slot")
+	}
+
 	loader := &SlotLoader{
 		TrustDomain:    c.TrustDomain,
 		Log:            c.Log,
 		Dir:            c.Dir,
 		Catalog:        c.Catalog,
 		UpstreamClient: m.upstreamClient,
+		Pool:           m.pool,
 	}
+
+	m.slotLoader = loader
 
 	journal, slots, err := loader.load(ctx)
 	if err != nil {
@@ -219,6 +257,256 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 	return m, nil
 }
 
+func (m *Manager) IsPoolMode() bool {
+	return m.c.CAKeySlots > 0
+}
+
+func (m *Manager) PoolSlotNum() int {
+	return m.pool.slot
+}
+
+// SyncFromJournal re-reads the journal from the datastore and updates
+// local state if another instance has prepared or activated keys.
+func (m *Manager) SyncFromJournal(ctx context.Context) error {
+	if !m.IsPoolMode() {
+		return nil
+	}
+
+	// The journal is read before taking the key mutexes, so that a slow
+	// datastore does not hold up the lookups of the local keys.
+	generation := m.journal.getGeneration()
+
+	caJournal, err := m.c.Catalog.GetDataStore().FetchNamedCAJournal(ctx, m.pool.journalID())
+	if err != nil {
+		return fmt.Errorf("failed to fetch CA journal: %w", err)
+	}
+
+	m.x509CAMutex.Lock()
+	defer m.x509CAMutex.Unlock()
+	m.jwtKeyMutex.Lock()
+	defer m.jwtKeyMutex.Unlock()
+	m.witKeyMutex.Lock()
+	defer m.witKeyMutex.Unlock()
+
+	if m.journal.getGeneration() != generation {
+		// This instance prepared or activated a key in the meantime, so what
+		// was read may be older than the local state. Leave it for the next
+		// sync.
+		return nil
+	}
+
+	entries := new(journal.Entries)
+	if err := proto.Unmarshal(caJournal.Data, entries); err != nil {
+		return fmt.Errorf("failed to unmarshal journal entries: %w", err)
+	}
+
+	x509Err := m.syncX509CAFromEntries(ctx, entries)
+	if !m.IsJWTSVIDsDisabled() {
+		m.syncJWTKeyFromEntries(ctx, entries)
+	}
+	if !m.IsWITSVIDsDisabled() {
+		m.syncWITKeyFromEntries(ctx, entries)
+	}
+
+	m.journal.setEntries(entries)
+	if caJournal.ActiveX509AuthorityID != "" {
+		m.journal.setActiveX509AuthorityID(caJournal.ActiveX509AuthorityID)
+	}
+
+	return x509Err
+}
+
+// syncX509CAFromEntries adopts the X509 CAs that other instances activated or
+// prepared. Entries are loaded into the slot they were written for, since the
+// slot ID determines the KeyManager key that backs them.
+func (m *Manager) syncX509CAFromEntries(ctx context.Context, entries *journal.Entries) error {
+	var active, prepared *journal.X509CAEntry
+	for _, entry := range entries.X509CAs {
+		switch entry.Status {
+		case journal.Status_ACTIVE:
+			active = entry
+		case journal.Status_PREPARED:
+			prepared = entry
+		default:
+		}
+	}
+
+	if active != nil && (m.currentX509CA.IsEmpty() || active.AuthorityId != m.currentX509CA.AuthorityID()) {
+		slot, badReason, err := m.slotLoader.loadX509CASlotFromEntry(ctx, active)
+		switch {
+		case err != nil:
+			return fmt.Errorf("failed to load activated X509 CA: %w", err)
+		case slot == nil:
+			return fmt.Errorf("failed to load activated X509 CA: %s", badReason)
+		}
+
+		m.c.Log.WithFields(logrus.Fields{
+			telemetry.Slot:             slot.id,
+			telemetry.LocalAuthorityID: slot.authorityID,
+		}).Info("Detected X509 CA activation by another instance, syncing")
+
+		// Slots are updated in place: callers such as the rotator hold on to
+		// them across calls.
+		if m.nextX509CA.id == slot.id {
+			// The slot that is next locally was activated: swap the slots,
+			// as a local rotation does.
+			m.currentX509CA, m.nextX509CA = m.nextX509CA, m.currentX509CA
+		}
+		m.nextX509CA.Reset()
+		*m.currentX509CA = *slot
+		m.c.CA.SetX509CA(m.currentX509CA.x509CA)
+	}
+
+	if prepared != nil && (m.nextX509CA.IsEmpty() || prepared.AuthorityId != m.nextX509CA.AuthorityID()) {
+		log := m.c.Log.WithFields(logrus.Fields{
+			telemetry.Slot:             prepared.SlotId,
+			telemetry.LocalAuthorityID: prepared.AuthorityId,
+		})
+		switch {
+		case prepared.SlotId == m.nextX509CA.id:
+			slot, badReason, err := m.slotLoader.loadX509CASlotFromEntry(ctx, prepared)
+			switch {
+			case err != nil:
+				log.WithError(err).Warn("Failed to load prepared X509 CA from another instance")
+			case slot == nil:
+				log.WithField(telemetry.Reason, badReason).Warn("Failed to load prepared X509 CA from another instance")
+			default:
+				log.Info("Detected X509 CA preparation by another instance, loading")
+				*m.nextX509CA = *slot
+			}
+		case !m.currentX509CA.IsEmpty():
+			log.Warn("Prepared X509 CA in the shared journal is not in the local next slot; ignoring")
+		default:
+		}
+	}
+
+	return nil
+}
+
+func (m *Manager) syncJWTKeyFromEntries(ctx context.Context, entries *journal.Entries) {
+	var active, prepared *journal.JWTKeyEntry
+	for _, entry := range entries.JwtKeys {
+		switch entry.Status {
+		case journal.Status_ACTIVE:
+			active = entry
+		case journal.Status_PREPARED:
+			prepared = entry
+		default:
+		}
+	}
+
+	if active != nil && (m.currentJWTKey.IsEmpty() || active.AuthorityId != m.currentJWTKey.AuthorityID()) {
+		log := m.c.Log.WithFields(logrus.Fields{
+			telemetry.Slot:             active.SlotId,
+			telemetry.LocalAuthorityID: active.AuthorityId,
+		})
+		slot, badReason, err := m.slotLoader.loadJWTKeySlotFromEntry(ctx, active)
+		switch {
+		case err != nil:
+			log.WithError(err).Warn("Failed to load activated JWT key from another instance")
+		case slot == nil:
+			log.WithField(telemetry.Reason, badReason).Warn("Failed to load activated JWT key from another instance")
+		default:
+			log.Info("Detected JWT key activation by another instance, syncing")
+			// Slots are updated in place: callers such as the rotator hold on to
+			// them across calls.
+			if m.nextJWTKey.id == slot.id {
+				// The slot that is next locally was activated: swap the slots,
+				// as a local rotation does.
+				m.currentJWTKey, m.nextJWTKey = m.nextJWTKey, m.currentJWTKey
+			}
+			m.nextJWTKey.Reset()
+			*m.currentJWTKey = *slot
+			m.c.CA.SetJWTKey(m.currentJWTKey.jwtKey)
+		}
+	}
+
+	if prepared != nil && (m.nextJWTKey.IsEmpty() || prepared.AuthorityId != m.nextJWTKey.AuthorityID()) {
+		log := m.c.Log.WithFields(logrus.Fields{
+			telemetry.Slot:             prepared.SlotId,
+			telemetry.LocalAuthorityID: prepared.AuthorityId,
+		})
+		switch {
+		case prepared.SlotId == m.nextJWTKey.id:
+			slot, badReason, err := m.slotLoader.loadJWTKeySlotFromEntry(ctx, prepared)
+			switch {
+			case err != nil:
+				log.WithError(err).Warn("Failed to load prepared JWT key from another instance")
+			case slot == nil:
+				log.WithField(telemetry.Reason, badReason).Warn("Failed to load prepared JWT key from another instance")
+			default:
+				log.Info("Detected JWT key preparation by another instance, loading")
+				*m.nextJWTKey = *slot
+			}
+		case !m.currentJWTKey.IsEmpty():
+			log.Warn("Prepared JWT key in the shared journal is not in the local next slot; ignoring")
+		default:
+		}
+	}
+}
+
+func (m *Manager) syncWITKeyFromEntries(ctx context.Context, entries *journal.Entries) {
+	var active, prepared *journal.WITKeyEntry
+	for _, entry := range entries.WitKeys {
+		switch entry.Status {
+		case journal.Status_ACTIVE:
+			active = entry
+		case journal.Status_PREPARED:
+			prepared = entry
+		default:
+		}
+	}
+
+	if active != nil && (m.currentWITKey.IsEmpty() || active.AuthorityId != m.currentWITKey.AuthorityID()) {
+		log := m.c.Log.WithFields(logrus.Fields{
+			telemetry.Slot:             active.SlotId,
+			telemetry.LocalAuthorityID: active.AuthorityId,
+		})
+		slot, badReason, err := m.slotLoader.loadWITKeySlotFromEntry(ctx, active)
+		switch {
+		case err != nil:
+			log.WithError(err).Warn("Failed to load activated WIT key from another instance")
+		case slot == nil:
+			log.WithField(telemetry.Reason, badReason).Warn("Failed to load activated WIT key from another instance")
+		default:
+			log.Info("Detected WIT key activation by another instance, syncing")
+			// Slots are updated in place: callers such as the rotator hold on to
+			// them across calls.
+			if m.nextWITKey.id == slot.id {
+				// The slot that is next locally was activated: swap the slots,
+				// as a local rotation does.
+				m.currentWITKey, m.nextWITKey = m.nextWITKey, m.currentWITKey
+			}
+			m.nextWITKey.Reset()
+			*m.currentWITKey = *slot
+			m.c.CA.SetWITKey(m.currentWITKey.witKey)
+		}
+	}
+
+	if prepared != nil && (m.nextWITKey.IsEmpty() || prepared.AuthorityId != m.nextWITKey.AuthorityID()) {
+		log := m.c.Log.WithFields(logrus.Fields{
+			telemetry.Slot:             prepared.SlotId,
+			telemetry.LocalAuthorityID: prepared.AuthorityId,
+		})
+		switch {
+		case prepared.SlotId == m.nextWITKey.id:
+			slot, badReason, err := m.slotLoader.loadWITKeySlotFromEntry(ctx, prepared)
+			switch {
+			case err != nil:
+				log.WithError(err).Warn("Failed to load prepared WIT key from another instance")
+			case slot == nil:
+				log.WithField(telemetry.Reason, badReason).Warn("Failed to load prepared WIT key from another instance")
+			default:
+				log.Info("Detected WIT key preparation by another instance, loading")
+				*m.nextWITKey = *slot
+			}
+		case !m.currentWITKey.IsEmpty():
+			log.Warn("Prepared WIT key in the shared journal is not in the local next slot; ignoring")
+		default:
+		}
+	}
+}
+
 func (m *Manager) Close() {
 	if m.upstreamClient != nil {
 		_ = m.upstreamClient.Close()
@@ -264,6 +552,14 @@ func (m *Manager) PrepareX509CA(ctx context.Context) (err error) {
 	m.x509CAMutex.Lock()
 	defer m.x509CAMutex.Unlock()
 
+	if m.IsPoolMode() {
+		return m.prepareX509CAPoolMode(ctx)
+	}
+
+	return m.prepareX509CALocal(ctx)
+}
+
+func (m *Manager) prepareX509CALocal(ctx context.Context) error {
 	// If current is not empty, prepare the next.
 	// If the journal has been started, we will be preparing on next.
 	// This is only needed when the journal has not been started.
@@ -300,8 +596,6 @@ func (m *Manager) PrepareX509CA(ctx context.Context) (err error) {
 	slot.issuedAt = now
 	slot.x509CA = x509CA
 	slot.status = journal.Status_PREPARED
-	// Set key from new CA, to be able to get it after
-	// slot moved to old state
 	slot.authorityID = x509util.SubjectKeyIDToString(x509CA.Certificate.SubjectKeyId)
 	slot.upstreamAuthorityID = x509util.SubjectKeyIDToString(x509CA.Certificate.AuthorityKeyId)
 	slot.publicKey = slot.x509CA.Certificate.PublicKey
@@ -354,6 +648,150 @@ func (m *Manager) PrepareX509CA(ctx context.Context) (err error) {
 	return nil
 }
 
+// prepareX509CAPoolMode prepares the X509 CA while holding the lock on the
+// shared journal row. The row lock is the only mutual exclusion between the
+// instances sharing the pool slot, so the key is generated and signed under
+// it: otherwise two instances could generate the same KeyManager key at the
+// same time. Local state is only updated once the journal is committed.
+func (m *Manager) prepareX509CAPoolMode(ctx context.Context) error {
+	target := m.currentX509CA
+	if !target.IsEmpty() {
+		target = m.nextX509CA
+	}
+	slotID := target.id
+
+	log := m.c.Log.WithField(telemetry.Slot, slotID)
+	log.Debug("Preparing X509 CA (pool mode)")
+
+	km := m.c.Catalog.GetKeyManager()
+
+	var prepared *x509CASlot
+	newEntries, err := m.claimKeyPreparation(ctx, keyKindX509CA, slotID, func(entries *journal.Entries) (bool, bool, error) {
+		prepared = nil
+		now := m.c.Clock.Now()
+		dirty := false
+		for _, entry := range entries.X509CAs {
+			if entry.SlotId != slotID {
+				continue
+			}
+			switch entry.Status {
+			case journal.Status_ACTIVE:
+				if entry.NotAfter <= now.Unix() {
+					continue
+				}
+				if target == m.currentX509CA {
+					// This instance has no current X509 CA yet and another
+					// one already activated it: load it instead.
+					slot, badReason, err := m.slotLoader.loadX509CASlotFromEntry(ctx, entry)
+					switch {
+					case err != nil:
+						return false, false, err
+					case slot != nil:
+						prepared = slot
+						continue
+					default:
+						return false, false, fmt.Errorf("active X509 CA in slot %q of the shared journal is unusable: %s", slotID, badReason)
+					}
+				}
+				// Generating the key would replace the key of the active
+				// X509 CA.
+				return false, false, fmt.Errorf("slot %q holds the active X509 CA in the shared journal; local state is out of date", slotID)
+			case journal.Status_PREPARED:
+				// Check if another instance already prepared the key
+				slot, badReason, err := m.slotLoader.loadX509CASlotFromEntry(ctx, entry)
+				switch {
+				case err != nil:
+					return false, false, err
+				case slot != nil:
+					prepared = slot
+				default:
+					log.WithField(telemetry.Reason, badReason).Warn("Discarding unusable prepared X509 CA from the shared journal")
+					entry.Status = journal.Status_OLD
+					dirty = true
+				}
+			default:
+			}
+		}
+		return prepared != nil, dirty, nil
+	})
+	if err != nil {
+		return err
+	}
+	if prepared != nil {
+		log.Info("X509 CA already prepared or activated by another instance, loading key")
+		// The slot is filled in place: callers such as the rotator hold on to
+		// it across the call.
+		*target = *prepared
+		m.journal.setEntries(newEntries)
+		return nil
+	}
+
+	// This instance holds the claim to prepare the key, so no other instance
+	// generates it in the meantime.
+	now := m.c.Clock.Now()
+	slot := newX509CASlot(slotID, m.pool)
+	x509CA, err := func() (*ca.X509CA, error) {
+		generateCtx, cancel := context.WithTimeout(ctx, keyGenerationTimeout)
+		defer cancel()
+		signer, err := km.GenerateKey(generateCtx, slot.KmKeyID(), m.c.X509CAKeyType)
+		if err != nil {
+			return nil, err
+		}
+
+		if m.upstreamClient != nil {
+			return m.upstreamSignX509CA(ctx, signer)
+		}
+		return m.selfSignX509CA(ctx, signer)
+	}()
+	if err != nil {
+		m.releaseKeyClaim(ctx, keyKindX509CA, slotID)
+		return err
+	}
+
+	slot.issuedAt = now
+	slot.x509CA = x509CA
+	slot.status = journal.Status_PREPARED
+	slot.authorityID = x509util.SubjectKeyIDToString(x509CA.Certificate.SubjectKeyId)
+	slot.upstreamAuthorityID = x509util.SubjectKeyIDToString(x509CA.Certificate.AuthorityKeyId)
+	slot.publicKey = x509CA.Certificate.PublicKey
+	slot.notAfter = x509CA.NotAfter
+
+	newEntries, err = m.commitPreparedKey(ctx, keyKindX509CA, slotID, func(entries *journal.Entries) {
+		entries.X509CAs = append(entries.X509CAs, &journal.X509CAEntry{
+			SlotId:              slotID,
+			IssuedAt:            now.Unix(),
+			NotAfter:            x509CA.NotAfter.Unix(),
+			NotAfterIsEffective: true,
+			Certificate:         x509CA.Certificate.Raw,
+			UpstreamChain:       chainDER(x509CA.UpstreamChain),
+			Status:              journal.Status_PREPARED,
+			AuthorityId:         slot.authorityID,
+			UpstreamAuthorityId: slot.upstreamAuthorityID,
+		})
+		if exceeded := len(entries.X509CAs) - journalCap; exceeded > 0 {
+			entries.X509CAs = slices.Clone(entries.X509CAs[exceeded:])
+		}
+	})
+	if err != nil {
+		return err
+	}
+
+	// The slot is filled in place: callers such as the rotator hold on to it
+	// across the call.
+	*target = *slot
+	m.journal.setEntries(newEntries)
+
+	m.c.Log.WithFields(logrus.Fields{
+		telemetry.Slot:                target.id,
+		telemetry.IssuedAt:            target.issuedAt,
+		telemetry.Expiration:          target.x509CA.Certificate.NotAfter,
+		telemetry.SelfSigned:          m.upstreamClient == nil,
+		telemetry.LocalAuthorityID:    target.authorityID,
+		telemetry.UpstreamAuthorityID: target.upstreamAuthorityID,
+	}).Info("X509 CA prepared (pool mode)")
+	return nil
+}
+
 func (m *Manager) IsUpstreamAuthority() bool {
 	return m.upstreamClient != nil
 }
@@ -373,6 +811,11 @@ func (m *Manager) RotateX509CA(ctx context.Context) error {
 		return errors.New("prepared X509 CA has expired")
 	}
 
+	if m.IsPoolMode() {
+		m.rotateX509CAPoolMode(ctx)
+		return nil
+	}
+
 	m.currentX509CA, m.nextX509CA = m.nextX509CA, m.currentX509CA
 	m.nextX509CA.Reset()
 	if err := m.journal.UpdateX509CAStatus(ctx, m.nextX509CA.AuthorityID(), journal.Status_OLD); err != nil {
@@ -381,6 +824,87 @@ func (m *Manager) RotateX509CA(ctx context.Context) error {
 
 	m.activateX509CA(ctx)
 	return nil
+}
+
+func (m *Manager) rotateX509CAPoolMode(ctx context.Context) {
+	nextAuthorityID := m.nextX509CA.AuthorityID()
+
+	var (
+		newEntries *journal.Entries
+		activeID   string
+		activated  bool
+	)
+	err := m.updateSharedJournal(ctx, func(caJournal *datastore.CAJournal) (*datastore.CAJournal, error) {
+		newEntries, activeID, activated = nil, "", false
+
+		entries := new(journal.Entries)
+		if err := proto.Unmarshal(caJournal.Data, entries); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal journal entries: %w", err)
+		}
+
+		var nextEntry *journal.X509CAEntry
+		for _, entry := range entries.X509CAs {
+			if entry.AuthorityId == nextAuthorityID {
+				nextEntry = entry
+			}
+		}
+
+		switch {
+		case nextEntry == nil:
+			return nil, fmt.Errorf("prepared X509 CA %q is not in the shared journal", nextAuthorityID)
+		case nextEntry.Status == journal.Status_ACTIVE:
+			// Already activated by another instance: only local state needs
+			// to catch up.
+			m.c.Log.Info("X509 CA already activated by another instance")
+			newEntries, activeID = entries, caJournal.ActiveX509AuthorityID
+			return nil, nil
+		case nextEntry.Status != journal.Status_PREPARED:
+			return nil, fmt.Errorf("prepared X509 CA %q is no longer prepared in the shared journal", nextAuthorityID)
+		}
+
+		// We're first: do the rotation
+		for _, entry := range entries.X509CAs {
+			if entry.Status == journal.Status_ACTIVE {
+				entry.Status = journal.Status_OLD
+			}
+		}
+		nextEntry.Status = journal.Status_ACTIVE
+
+		data, err := proto.Marshal(entries)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal journal entries: %w", err)
+		}
+		caJournal.Data = data
+		caJournal.ActiveX509AuthorityID = activeAuthorityID(nextEntry)
+
+		newEntries, activeID, activated = entries, caJournal.ActiveX509AuthorityID, true
+		return caJournal, nil
+	})
+	if err != nil {
+		m.c.Log.WithError(err).Error("Failed to rotate X509 CA in pool mode")
+		return
+	}
+
+	// The journal is committed: update the local state.
+	m.currentX509CA, m.nextX509CA = m.nextX509CA, m.currentX509CA
+	m.nextX509CA.Reset()
+	m.currentX509CA.status = journal.Status_ACTIVE
+
+	m.journal.setEntries(newEntries)
+	if activeID != "" {
+		m.journal.setActiveX509AuthorityID(activeID)
+	}
+	m.c.CA.SetX509CA(m.currentX509CA.x509CA)
+
+	if activated {
+		m.c.Log.WithFields(logrus.Fields{
+			telemetry.Slot:                m.currentX509CA.id,
+			telemetry.IssuedAt:            m.currentX509CA.issuedAt,
+			telemetry.Expiration:          m.currentX509CA.x509CA.Certificate.NotAfter,
+			telemetry.LocalAuthorityID:    m.currentX509CA.authorityID,
+			telemetry.UpstreamAuthorityID: m.currentX509CA.upstreamAuthorityID,
+		}).Info("X509 CA activated (pool mode)")
+	}
 }
 
 func (m *Manager) GetCurrentJWTKeySlot() Slot {
@@ -408,7 +932,14 @@ func (m *Manager) PrepareJWTKey(ctx context.Context) (err error) {
 	m.jwtKeyMutex.Lock()
 	defer m.jwtKeyMutex.Unlock()
 
-	// If current slot is not empty, use next to prepare
+	if m.IsPoolMode() {
+		return m.prepareJWTKeyPoolMode(ctx)
+	}
+
+	return m.prepareJWTKeyLocal(ctx)
+}
+
+func (m *Manager) prepareJWTKeyLocal(ctx context.Context) error {
 	slot := m.currentJWTKey
 	if !slot.IsEmpty() {
 		slot = m.nextJWTKey
@@ -461,6 +992,155 @@ func (m *Manager) PrepareJWTKey(ctx context.Context) (err error) {
 	return nil
 }
 
+// prepareJWTKeyPoolMode prepares the JWT key while holding the lock on the
+// shared journal row. See prepareX509CAPoolMode.
+func (m *Manager) prepareJWTKeyPoolMode(ctx context.Context) error {
+	target := m.currentJWTKey
+	if !target.IsEmpty() {
+		target = m.nextJWTKey
+	}
+	slotID := target.id
+
+	log := m.c.Log.WithField(telemetry.Slot, slotID)
+	log.Debug("Preparing JWT key (pool mode)")
+
+	km := m.c.Catalog.GetKeyManager()
+
+	var prepared *jwtKeySlot
+	newEntries, err := m.claimKeyPreparation(ctx, keyKindJWTKey, slotID, func(entries *journal.Entries) (bool, bool, error) {
+		prepared = nil
+		now := m.c.Clock.Now()
+		dirty := false
+		for _, entry := range entries.JwtKeys {
+			if entry.SlotId != slotID {
+				continue
+			}
+			switch entry.Status {
+			case journal.Status_ACTIVE:
+				if entry.NotAfter <= now.Unix() {
+					continue
+				}
+				if target == m.currentJWTKey {
+					// This instance has no current JWT key yet and another
+					// one already activated it: load it instead.
+					slot, badReason, err := m.slotLoader.loadJWTKeySlotFromEntry(ctx, entry)
+					switch {
+					case err != nil:
+						return false, false, err
+					case slot != nil:
+						prepared = slot
+						continue
+					default:
+						return false, false, fmt.Errorf("active JWT key in slot %q of the shared journal is unusable: %s", slotID, badReason)
+					}
+				}
+				// Generating the key would replace the active JWT key.
+				return false, false, fmt.Errorf("slot %q holds the active JWT key in the shared journal; local state is out of date", slotID)
+			case journal.Status_PREPARED:
+				// Check if another instance already prepared the key
+				slot, badReason, err := m.slotLoader.loadJWTKeySlotFromEntry(ctx, entry)
+				switch {
+				case err != nil:
+					return false, false, err
+				case slot != nil:
+					prepared = slot
+				default:
+					log.WithField(telemetry.Reason, badReason).Warn("Discarding unusable prepared JWT key from the shared journal")
+					entry.Status = journal.Status_OLD
+					dirty = true
+				}
+			default:
+			}
+		}
+		return prepared != nil, dirty, nil
+	})
+	if err != nil {
+		return err
+	}
+	if prepared != nil {
+		log.Info("JWT key already prepared or activated by another instance, loading key")
+		// The slot is filled in place: callers such as the rotator hold on to
+		// it across the call.
+		*target = *prepared
+		m.journal.setEntries(newEntries)
+		return nil
+	}
+
+	// This instance holds the claim to prepare the key, so no other instance
+	// generates it in the meantime.
+	now := m.c.Clock.Now()
+	slot := newJWTKeySlot(slotID, m.pool)
+	jwtKey, pkixBytes, err := func() (*ca.JWTKey, []byte, error) {
+		generateCtx, cancel := context.WithTimeout(ctx, keyGenerationTimeout)
+		defer cancel()
+		signer, err := km.GenerateKey(generateCtx, slot.KmKeyID(), m.c.JWTKeyType)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		jwtKey, err := newJWTKey(signer, now.Add(m.caTTL))
+		if err != nil {
+			return nil, nil, err
+		}
+
+		publicKey, err := publicKeyFromJWTKey(jwtKey)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		if _, err := m.PublishJWTKey(ctx, publicKey); err != nil {
+			return nil, nil, err
+		}
+
+		pkixBytes, err := x509.MarshalPKIXPublicKey(jwtKey.Signer.Public())
+		if err != nil {
+			return nil, nil, err
+		}
+		return jwtKey, pkixBytes, nil
+	}()
+	if err != nil {
+		m.releaseKeyClaim(ctx, keyKindJWTKey, slotID)
+		return err
+	}
+
+	slot.issuedAt = now
+	slot.jwtKey = jwtKey
+	slot.status = journal.Status_PREPARED
+	slot.authorityID = jwtKey.Kid
+	slot.notAfter = jwtKey.NotAfter
+
+	newEntries, err = m.commitPreparedKey(ctx, keyKindJWTKey, slotID, func(entries *journal.Entries) {
+		entries.JwtKeys = append(entries.JwtKeys, &journal.JWTKeyEntry{
+			SlotId:      slotID,
+			IssuedAt:    now.Unix(),
+			Kid:         jwtKey.Kid,
+			PublicKey:   pkixBytes,
+			NotAfter:    jwtKey.NotAfter.Unix(),
+			Status:      journal.Status_PREPARED,
+			AuthorityId: jwtKey.Kid,
+		})
+		if exceeded := len(entries.JwtKeys) - journalCap; exceeded > 0 {
+			entries.JwtKeys = slices.Clone(entries.JwtKeys[exceeded:])
+		}
+	})
+	if err != nil {
+		return err
+	}
+
+	// The slot is filled in place: callers such as the rotator hold on to it
+	// across the call.
+	*target = *slot
+	m.journal.setEntries(newEntries)
+
+	m.c.Log.WithFields(logrus.Fields{
+		telemetry.Slot:             target.id,
+		telemetry.IssuedAt:         target.issuedAt,
+		telemetry.Expiration:       target.jwtKey.NotAfter,
+		telemetry.LocalAuthorityID: target.authorityID,
+	}).Info("JWT key prepared (pool mode)")
+	return nil
+}
+
 func (m *Manager) ActivateJWTKey(ctx context.Context) {
 	if m.IsJWTSVIDsDisabled() {
 		return
@@ -479,6 +1159,11 @@ func (m *Manager) RotateJWTKey(ctx context.Context) {
 	m.jwtKeyMutex.Lock()
 	defer m.jwtKeyMutex.Unlock()
 
+	if m.IsPoolMode() {
+		m.rotateJWTKeyPoolMode(ctx)
+		return
+	}
+
 	m.currentJWTKey, m.nextJWTKey = m.nextJWTKey, m.currentJWTKey
 	m.nextJWTKey.Reset()
 
@@ -487,6 +1172,80 @@ func (m *Manager) RotateJWTKey(ctx context.Context) {
 	}
 
 	m.activateJWTKey(ctx)
+}
+
+func (m *Manager) rotateJWTKeyPoolMode(ctx context.Context) {
+	nextAuthorityID := m.nextJWTKey.AuthorityID()
+
+	var (
+		newEntries *journal.Entries
+		activated  bool
+	)
+	err := m.updateSharedJournal(ctx, func(caJournal *datastore.CAJournal) (*datastore.CAJournal, error) {
+		newEntries, activated = nil, false
+
+		entries := new(journal.Entries)
+		if err := proto.Unmarshal(caJournal.Data, entries); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal journal entries: %w", err)
+		}
+
+		var nextEntry *journal.JWTKeyEntry
+		for _, entry := range entries.JwtKeys {
+			if entry.AuthorityId == nextAuthorityID {
+				nextEntry = entry
+			}
+		}
+
+		switch {
+		case nextEntry == nil:
+			return nil, fmt.Errorf("prepared JWT key %q is not in the shared journal", nextAuthorityID)
+		case nextEntry.Status == journal.Status_ACTIVE:
+			// Already activated by another instance: only local state needs
+			// to catch up.
+			m.c.Log.Info("JWT key already activated by another instance")
+			newEntries = entries
+			return nil, nil
+		case nextEntry.Status != journal.Status_PREPARED:
+			return nil, fmt.Errorf("prepared JWT key %q is no longer prepared in the shared journal", nextAuthorityID)
+		}
+
+		for _, entry := range entries.JwtKeys {
+			if entry.Status == journal.Status_ACTIVE {
+				entry.Status = journal.Status_OLD
+			}
+		}
+		nextEntry.Status = journal.Status_ACTIVE
+
+		data, err := proto.Marshal(entries)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal journal entries: %w", err)
+		}
+		caJournal.Data = data
+
+		newEntries, activated = entries, true
+		return caJournal, nil
+	})
+	if err != nil {
+		m.c.Log.WithError(err).Error("Failed to rotate JWT key in pool mode")
+		return
+	}
+
+	// The journal is committed: update the local state.
+	m.currentJWTKey, m.nextJWTKey = m.nextJWTKey, m.currentJWTKey
+	m.nextJWTKey.Reset()
+	m.currentJWTKey.status = journal.Status_ACTIVE
+
+	m.journal.setEntries(newEntries)
+	m.c.CA.SetJWTKey(m.currentJWTKey.jwtKey)
+
+	if activated {
+		m.c.Log.WithFields(logrus.Fields{
+			telemetry.Slot:             m.currentJWTKey.id,
+			telemetry.IssuedAt:         m.currentJWTKey.issuedAt,
+			telemetry.Expiration:       m.currentJWTKey.jwtKey.NotAfter,
+			telemetry.LocalAuthorityID: m.currentJWTKey.authorityID,
+		}).Info("JWT key activated (pool mode)")
+	}
 }
 
 // PublishJWTKey publishes the passed JWK to the upstream server using the configured
@@ -559,7 +1318,14 @@ func (m *Manager) PrepareWITKey(ctx context.Context) (err error) {
 	m.witKeyMutex.Lock()
 	defer m.witKeyMutex.Unlock()
 
-	// If current slot is not empty, use next to prepare
+	if m.IsPoolMode() {
+		return m.prepareWITKeyPoolMode(ctx)
+	}
+
+	return m.prepareWITKeyLocal(ctx)
+}
+
+func (m *Manager) prepareWITKeyLocal(ctx context.Context) error {
 	slot := m.currentWITKey
 	if !slot.IsEmpty() {
 		slot = m.nextWITKey
@@ -612,6 +1378,155 @@ func (m *Manager) PrepareWITKey(ctx context.Context) (err error) {
 	return nil
 }
 
+// prepareWITKeyPoolMode prepares the WIT key while holding the lock on the
+// shared journal row. See prepareX509CAPoolMode.
+func (m *Manager) prepareWITKeyPoolMode(ctx context.Context) error {
+	target := m.currentWITKey
+	if !target.IsEmpty() {
+		target = m.nextWITKey
+	}
+	slotID := target.id
+
+	log := m.c.Log.WithField(telemetry.Slot, slotID)
+	log.Debug("Preparing WIT key (pool mode)")
+
+	km := m.c.Catalog.GetKeyManager()
+
+	var prepared *witKeySlot
+	newEntries, err := m.claimKeyPreparation(ctx, keyKindWITKey, slotID, func(entries *journal.Entries) (bool, bool, error) {
+		prepared = nil
+		now := m.c.Clock.Now()
+		dirty := false
+		for _, entry := range entries.WitKeys {
+			if entry.SlotId != slotID {
+				continue
+			}
+			switch entry.Status {
+			case journal.Status_ACTIVE:
+				if entry.NotAfter <= now.Unix() {
+					continue
+				}
+				if target == m.currentWITKey {
+					// This instance has no current WIT key yet and another
+					// one already activated it: load it instead.
+					slot, badReason, err := m.slotLoader.loadWITKeySlotFromEntry(ctx, entry)
+					switch {
+					case err != nil:
+						return false, false, err
+					case slot != nil:
+						prepared = slot
+						continue
+					default:
+						return false, false, fmt.Errorf("active WIT key in slot %q of the shared journal is unusable: %s", slotID, badReason)
+					}
+				}
+				// Generating the key would replace the active WIT key.
+				return false, false, fmt.Errorf("slot %q holds the active WIT key in the shared journal; local state is out of date", slotID)
+			case journal.Status_PREPARED:
+				// Check if another instance already prepared the key
+				slot, badReason, err := m.slotLoader.loadWITKeySlotFromEntry(ctx, entry)
+				switch {
+				case err != nil:
+					return false, false, err
+				case slot != nil:
+					prepared = slot
+				default:
+					log.WithField(telemetry.Reason, badReason).Warn("Discarding unusable prepared WIT key from the shared journal")
+					entry.Status = journal.Status_OLD
+					dirty = true
+				}
+			default:
+			}
+		}
+		return prepared != nil, dirty, nil
+	})
+	if err != nil {
+		return err
+	}
+	if prepared != nil {
+		log.Info("WIT key already prepared or activated by another instance, loading key")
+		// The slot is filled in place: callers such as the rotator hold on to
+		// it across the call.
+		*target = *prepared
+		m.journal.setEntries(newEntries)
+		return nil
+	}
+
+	// This instance holds the claim to prepare the key, so no other instance
+	// generates it in the meantime.
+	now := m.c.Clock.Now()
+	slot := newWITKeySlot(slotID, m.pool)
+	witKey, pkixBytes, err := func() (*ca.WITKey, []byte, error) {
+		generateCtx, cancel := context.WithTimeout(ctx, keyGenerationTimeout)
+		defer cancel()
+		signer, err := km.GenerateKey(generateCtx, slot.KmKeyID(), m.c.WITKeyType)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		witKey, err := newWITKey(signer, now.Add(m.caTTL))
+		if err != nil {
+			return nil, nil, err
+		}
+
+		publicKey, err := publicKeyFromWITKey(witKey)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		if _, err := m.PublishWITKey(ctx, publicKey); err != nil {
+			return nil, nil, err
+		}
+
+		pkixBytes, err := x509.MarshalPKIXPublicKey(witKey.Signer.Public())
+		if err != nil {
+			return nil, nil, err
+		}
+		return witKey, pkixBytes, nil
+	}()
+	if err != nil {
+		m.releaseKeyClaim(ctx, keyKindWITKey, slotID)
+		return err
+	}
+
+	slot.issuedAt = now
+	slot.witKey = witKey
+	slot.status = journal.Status_PREPARED
+	slot.authorityID = witKey.Kid
+	slot.notAfter = witKey.NotAfter
+
+	newEntries, err = m.commitPreparedKey(ctx, keyKindWITKey, slotID, func(entries *journal.Entries) {
+		entries.WitKeys = append(entries.WitKeys, &journal.WITKeyEntry{
+			SlotId:      slotID,
+			IssuedAt:    now.Unix(),
+			Kid:         witKey.Kid,
+			PublicKey:   pkixBytes,
+			NotAfter:    witKey.NotAfter.Unix(),
+			Status:      journal.Status_PREPARED,
+			AuthorityId: witKey.Kid,
+		})
+		if exceeded := len(entries.WitKeys) - journalCap; exceeded > 0 {
+			entries.WitKeys = slices.Clone(entries.WitKeys[exceeded:])
+		}
+	})
+	if err != nil {
+		return err
+	}
+
+	// The slot is filled in place: callers such as the rotator hold on to it
+	// across the call.
+	*target = *slot
+	m.journal.setEntries(newEntries)
+
+	m.c.Log.WithFields(logrus.Fields{
+		telemetry.Slot:             target.id,
+		telemetry.IssuedAt:         target.issuedAt,
+		telemetry.Expiration:       target.witKey.NotAfter,
+		telemetry.LocalAuthorityID: target.authorityID,
+	}).Info("WIT key prepared (pool mode)")
+	return nil
+}
+
 func (m *Manager) ActivateWITKey(ctx context.Context) {
 	if m.IsWITSVIDsDisabled() {
 		return
@@ -629,6 +1544,11 @@ func (m *Manager) RotateWITKey(ctx context.Context) {
 
 	m.witKeyMutex.Lock()
 	defer m.witKeyMutex.Unlock()
+
+	if m.IsPoolMode() {
+		m.rotateWITKeyPoolMode(ctx)
+		return
+	}
 
 	m.currentWITKey, m.nextWITKey = m.nextWITKey, m.currentWITKey
 	m.nextWITKey.Reset()
@@ -670,6 +1590,80 @@ func (m *Manager) PublishWITKey(ctx context.Context, witKey *common.PublicKey) (
 	}
 
 	return bundle.WitSigningKeys, nil
+}
+
+func (m *Manager) rotateWITKeyPoolMode(ctx context.Context) {
+	nextAuthorityID := m.nextWITKey.AuthorityID()
+
+	var (
+		newEntries *journal.Entries
+		activated  bool
+	)
+	err := m.updateSharedJournal(ctx, func(caJournal *datastore.CAJournal) (*datastore.CAJournal, error) {
+		newEntries, activated = nil, false
+
+		entries := new(journal.Entries)
+		if err := proto.Unmarshal(caJournal.Data, entries); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal journal entries: %w", err)
+		}
+
+		var nextEntry *journal.WITKeyEntry
+		for _, entry := range entries.WitKeys {
+			if entry.AuthorityId == nextAuthorityID {
+				nextEntry = entry
+			}
+		}
+
+		switch {
+		case nextEntry == nil:
+			return nil, fmt.Errorf("prepared WIT key %q is not in the shared journal", nextAuthorityID)
+		case nextEntry.Status == journal.Status_ACTIVE:
+			// Already activated by another instance: only local state needs
+			// to catch up.
+			m.c.Log.Info("WIT key already activated by another instance")
+			newEntries = entries
+			return nil, nil
+		case nextEntry.Status != journal.Status_PREPARED:
+			return nil, fmt.Errorf("prepared WIT key %q is no longer prepared in the shared journal", nextAuthorityID)
+		}
+
+		for _, entry := range entries.WitKeys {
+			if entry.Status == journal.Status_ACTIVE {
+				entry.Status = journal.Status_OLD
+			}
+		}
+		nextEntry.Status = journal.Status_ACTIVE
+
+		data, err := proto.Marshal(entries)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal journal entries: %w", err)
+		}
+		caJournal.Data = data
+
+		newEntries, activated = entries, true
+		return caJournal, nil
+	})
+	if err != nil {
+		m.c.Log.WithError(err).Error("Failed to rotate WIT key in pool mode")
+		return
+	}
+
+	// The journal is committed: update the local state.
+	m.currentWITKey, m.nextWITKey = m.nextWITKey, m.currentWITKey
+	m.nextWITKey.Reset()
+	m.currentWITKey.status = journal.Status_ACTIVE
+
+	m.journal.setEntries(newEntries)
+	m.c.CA.SetWITKey(m.currentWITKey.witKey)
+
+	if activated {
+		m.c.Log.WithFields(logrus.Fields{
+			telemetry.Slot:             m.currentWITKey.id,
+			telemetry.IssuedAt:         m.currentWITKey.issuedAt,
+			telemetry.Expiration:       m.currentWITKey.witKey.NotAfter,
+			telemetry.LocalAuthorityID: m.currentWITKey.authorityID,
+		}).Info("WIT key activated (pool mode)")
+	}
 }
 
 func (m *Manager) SubscribeToLocalBundle(ctx context.Context) error {

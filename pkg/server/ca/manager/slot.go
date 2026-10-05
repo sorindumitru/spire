@@ -54,14 +54,16 @@ type SlotLoader struct {
 	Dir            string
 	Catalog        catalog.Catalog
 	UpstreamClient *ca.UpstreamClient
+	Pool           keyPool
 }
 
 func (s *SlotLoader) load(ctx context.Context) (*Journal, map[SlotPosition]Slot, error) {
 	log := s.Log
 
 	jc := &journalConfig{
-		cat: s.Catalog,
-		log: log,
+		cat:           s.Catalog,
+		log:           log,
+		poolJournalID: s.Pool.journalID(),
 	}
 
 	// Load the journal and see if we can figure out the next and current
@@ -187,15 +189,15 @@ func (s *SlotLoader) getX509CASlots(ctx context.Context, entries []*journal.X509
 	case current != nil:
 		// current is set, complete next if required
 		if next == nil {
-			next = newX509CASlot(otherSlotID(current.id))
+			next = newX509CASlot(otherSlotID(current.id), s.Pool)
 		}
 	case next != nil:
 		// next is set but not current. swap them and initialize next with an empty slot.
-		current, next = next, newX509CASlot(otherSlotID(next.id))
+		current, next = next, newX509CASlot(otherSlotID(next.id), s.Pool)
 	default:
 		// neither are set. initialize them with empty slots.
-		current = newX509CASlot("A")
-		next = newX509CASlot("B")
+		current = newX509CASlot("A", s.Pool)
+		next = newX509CASlot("B", s.Pool)
 	}
 
 	return current, next, migratedExpirations, nil
@@ -249,15 +251,15 @@ func (s *SlotLoader) getJWTKeysSlots(ctx context.Context, entries []*journal.JWT
 	case current != nil:
 		// current is set, complete next if required
 		if next == nil {
-			next = newJWTKeySlot(otherSlotID(current.id))
+			next = newJWTKeySlot(otherSlotID(current.id), s.Pool)
 		}
 	case next != nil:
 		// next is set but not current. swap them and initialize next with an empty slot.
-		current, next = next, newJWTKeySlot(otherSlotID(next.id))
+		current, next = next, newJWTKeySlot(otherSlotID(next.id), s.Pool)
 	default:
 		// neither are set. initialize them with empty slots.
-		current = newJWTKeySlot("A")
-		next = newJWTKeySlot("B")
+		current = newJWTKeySlot("A", s.Pool)
+		next = newJWTKeySlot("B", s.Pool)
 	}
 
 	return current, next, nil
@@ -311,15 +313,15 @@ func (s *SlotLoader) getWITKeysSlots(ctx context.Context, entries []*journal.WIT
 	case current != nil:
 		// current is set, complete next if required
 		if next == nil {
-			next = newWITKeySlot(otherSlotID(current.id))
+			next = newWITKeySlot(otherSlotID(current.id), s.Pool)
 		}
 	case next != nil:
 		// next is set but not current. swap them and initialize next with an empty slot.
-		current, next = next, newWITKeySlot(otherSlotID(next.id))
+		current, next = next, newWITKeySlot(otherSlotID(next.id), s.Pool)
 	default:
 		// neither are set. initialize them with empty slots.
-		current = newWITKeySlot("A")
-		next = newWITKeySlot("B")
+		current = newWITKeySlot("A", s.Pool)
+		next = newWITKeySlot("B", s.Pool)
 	}
 
 	return current, next, nil
@@ -453,7 +455,7 @@ func (s *SlotLoader) loadX509CASlotFromEntry(ctx context.Context, entry *journal
 		return nil, "slot expired", nil
 	}
 
-	signer, err := s.makeSigner(ctx, x509CAKmKeyID(entry.SlotId))
+	signer, err := s.makeSigner(ctx, x509CAKmKeyID(entry.SlotId, s.Pool))
 	if err != nil {
 		return nil, "", err
 	}
@@ -481,6 +483,7 @@ func (s *SlotLoader) loadX509CASlotFromEntry(ctx context.Context, entry *journal
 		upstreamAuthorityID: entry.UpstreamAuthorityId,
 		publicKey:           signer.Public(),
 		notAfter:            notAfter,
+		pool:                s.Pool,
 	}, "", nil
 }
 
@@ -564,7 +567,7 @@ func (s *SlotLoader) loadJWTKeySlotFromEntry(ctx context.Context, entry *journal
 		return nil, "", err
 	}
 
-	signer, err := s.makeSigner(ctx, jwtKeyKmKeyID(entry.SlotId))
+	signer, err := s.makeSigner(ctx, jwtKeyKmKeyID(entry.SlotId, s.Pool))
 	if err != nil {
 		return nil, "", err
 	}
@@ -587,6 +590,7 @@ func (s *SlotLoader) loadJWTKeySlotFromEntry(ctx context.Context, entry *journal
 		status:      entry.Status,
 		authorityID: entry.AuthorityId,
 		notAfter:    time.Unix(entry.NotAfter, 0),
+		pool:        s.Pool,
 	}, "", nil
 }
 
@@ -627,7 +631,7 @@ func (s *SlotLoader) loadWITKeySlotFromEntry(ctx context.Context, entry *journal
 		return nil, "", err
 	}
 
-	signer, err := s.makeSigner(ctx, witKeyKmKeyID(entry.SlotId))
+	signer, err := s.makeSigner(ctx, witKeyKmKeyID(entry.SlotId, s.Pool))
 	if err != nil {
 		return nil, "", err
 	}
@@ -650,6 +654,7 @@ func (s *SlotLoader) loadWITKeySlotFromEntry(ctx context.Context, entry *journal
 		status:      entry.Status,
 		authorityID: entry.AuthorityId,
 		notAfter:    time.Unix(entry.NotAfter, 0),
+		pool:        s.Pool,
 	}, "", nil
 }
 
@@ -667,16 +672,59 @@ func (s *SlotLoader) makeSigner(ctx context.Context, keyID string) (crypto.Signe
 	}
 }
 
-func x509CAKmKeyID(id string) string {
-	return fmt.Sprintf("x509-CA-%s", id)
+// keyPool identifies the shared key pool slot a server instance is assigned
+// to. The zero value means shared key pools are disabled.
+type keyPool struct {
+	// prefix is an optional label included in the KeyManager key IDs. It
+	// tells apart groups of servers (e.g. root servers and the different
+	// groups of downstream servers) that use the same KeyManager backend.
+	prefix string
+	// slot is the pool slot number (1..CAKeySlots), or 0 when shared key
+	// pools are disabled.
+	slot int
 }
 
-func jwtKeyKmKeyID(id string) string {
-	return fmt.Sprintf("JWT-Signer-%s", id)
+// kmKeyID returns the KeyManager key ID for the given kind of key (e.g.
+// "x509-CA") and slot ID ("A" or "B"):
+//
+//	pools disabled:      x509-CA-A
+//	pool slot 1:         x509-CA-1-A
+//	prefix "root", slot 1: x509-CA-root-1-A
+func (p keyPool) kmKeyID(kind, id string) string {
+	switch {
+	case p.slot <= 0:
+		return fmt.Sprintf("%s-%s", kind, id)
+	case p.prefix == "":
+		return fmt.Sprintf("%s-%d-%s", kind, p.slot, id)
+	default:
+		return fmt.Sprintf("%s-%s-%d-%s", kind, p.prefix, p.slot, id)
+	}
 }
 
-func witKeyKmKeyID(id string) string {
-	return fmt.Sprintf("WIT-Signer-%s", id)
+// journalID returns the journal ID of the CA journal shared by the instances
+// assigned to the pool slot, or an empty string when shared key pools are
+// disabled.
+func (p keyPool) journalID() string {
+	switch {
+	case p.slot <= 0:
+		return ""
+	case p.prefix == "":
+		return fmt.Sprintf("key-pool-%d", p.slot)
+	default:
+		return fmt.Sprintf("key-pool-%s-%d", p.prefix, p.slot)
+	}
+}
+
+func x509CAKmKeyID(id string, pool keyPool) string {
+	return pool.kmKeyID("x509-CA", id)
+}
+
+func jwtKeyKmKeyID(id string, pool keyPool) string {
+	return pool.kmKeyID("JWT-Signer", id)
+}
+
+func witKeyKmKeyID(id string, pool keyPool) string {
+	return pool.kmKeyID("WIT-Signer", id)
 }
 
 func containsJwkSigningKeyID(keys []*common.PublicKey, kid string) bool {
@@ -734,11 +782,13 @@ type x509CASlot struct {
 	publicKey           crypto.PublicKey
 	notAfter            time.Time
 	upstreamAuthorityID string
+	pool                keyPool
 }
 
-func newX509CASlot(id string) *x509CASlot {
+func newX509CASlot(id string, pool keyPool) *x509CASlot {
 	return &x509CASlot{
-		id: id,
+		id:   id,
+		pool: pool,
 	}
 }
 
@@ -747,7 +797,7 @@ func (s *x509CASlot) UpstreamAuthorityID() string {
 }
 
 func (s *x509CASlot) KmKeyID() string {
-	return x509CAKmKeyID(s.id)
+	return x509CAKmKeyID(s.id, s.pool)
 }
 
 func (s *x509CASlot) IsEmpty() bool {
@@ -794,16 +844,18 @@ type jwtKeySlot struct {
 	status      journal.Status
 	authorityID string
 	notAfter    time.Time
+	pool        keyPool
 }
 
-func newJWTKeySlot(id string) *jwtKeySlot {
+func newJWTKeySlot(id string, pool keyPool) *jwtKeySlot {
 	return &jwtKeySlot{
-		id: id,
+		id:   id,
+		pool: pool,
 	}
 }
 
 func (s *jwtKeySlot) KmKeyID() string {
-	return jwtKeyKmKeyID(s.id)
+	return jwtKeyKmKeyID(s.id, s.pool)
 }
 
 func (s *jwtKeySlot) Status() journal.Status {
@@ -853,16 +905,18 @@ type witKeySlot struct {
 	status      journal.Status
 	authorityID string
 	notAfter    time.Time
+	pool        keyPool
 }
 
-func newWITKeySlot(id string) *witKeySlot {
+func newWITKeySlot(id string, pool keyPool) *witKeySlot {
 	return &witKeySlot{
-		id: id,
+		id:   id,
+		pool: pool,
 	}
 }
 
 func (s *witKeySlot) KmKeyID() string {
-	return witKeyKmKeyID(s.id)
+	return witKeyKmKeyID(s.id, s.pool)
 }
 
 func (s *witKeySlot) Status() journal.Status {

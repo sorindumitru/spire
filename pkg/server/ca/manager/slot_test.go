@@ -165,7 +165,7 @@ func TestLegacyX509CAExpiryMigration(t *testing.T) {
 		testca.WithLifetime(now.Add(-time.Minute), now.Add(2*time.Hour)),
 		testca.WithKeyUsage(x509.KeyUsageCertSign|x509.KeyUsageCRLSign),
 	)
-	localKey, err := km.GenerateKey(ctx, x509CAKmKeyID("A"), keymanager.ECP256)
+	localKey, err := km.GenerateKey(ctx, x509CAKmKeyID("A", keyPool{}), keymanager.ECP256)
 	require.NoError(t, err)
 	localTemplate.SubjectKeyId, err = x509util.GetSubjectKeyID(localKey.Public())
 	require.NoError(t, err)
@@ -422,8 +422,8 @@ func TestJournalLoad(t *testing.T) {
 				NextX509CASlot:    &x509CASlot{id: "B"},
 				CurrentJWTKeySlot: &jwtKeySlot{id: "A"},
 				NextJWTKeySlot:    &jwtKeySlot{id: "B"},
-				CurrentWITKeySlot: newWITKeySlot("A"),
-				NextWITKeySlot:    newWITKeySlot("B"),
+				CurrentWITKeySlot: newWITKeySlot("A", keyPool{}),
+				NextWITKeySlot:    newWITKeySlot("B", keyPool{}),
 			},
 			expectLogs: []spiretest.LogEntry{
 				{
@@ -510,7 +510,7 @@ func TestJournalLoad(t *testing.T) {
 					authorityID: "",
 					notAfter:    notAfter,
 				},
-				NextWITKeySlot: newWITKeySlot("A"),
+				NextWITKeySlot: newWITKeySlot("A", keyPool{}),
 			},
 			expectLogs: []spiretest.LogEntry{
 				{
@@ -604,7 +604,7 @@ func TestJournalLoad(t *testing.T) {
 					authorityID: "a",
 					notAfter:    notAfter,
 				},
-				NextWITKeySlot: newWITKeySlot("B"),
+				NextWITKeySlot: newWITKeySlot("B", keyPool{}),
 			},
 			expectLogs: []spiretest.LogEntry{
 				{
@@ -1029,12 +1029,12 @@ func TestJournalLoad(t *testing.T) {
 				},
 			},
 			expectSlots: map[SlotPosition]Slot{
-				CurrentX509CASlot: newX509CASlot("A"),
-				NextX509CASlot:    newX509CASlot("B"),
-				CurrentJWTKeySlot: newJWTKeySlot("A"),
-				NextJWTKeySlot:    newJWTKeySlot("B"),
-				CurrentWITKeySlot: newWITKeySlot("A"),
-				NextWITKeySlot:    newWITKeySlot("B"),
+				CurrentX509CASlot: newX509CASlot("A", keyPool{}),
+				NextX509CASlot:    newX509CASlot("B", keyPool{}),
+				CurrentJWTKeySlot: newJWTKeySlot("A", keyPool{}),
+				NextJWTKeySlot:    newJWTKeySlot("B", keyPool{}),
+				CurrentWITKeySlot: newWITKeySlot("A", keyPool{}),
+				NextWITKeySlot:    newWITKeySlot("B", keyPool{}),
 			},
 			expectLogs: []spiretest.LogEntry{
 				{
@@ -1115,12 +1115,12 @@ func TestJournalLoad(t *testing.T) {
 				},
 			},
 			expectSlots: map[SlotPosition]Slot{
-				CurrentX509CASlot: newX509CASlot("A"),
-				NextX509CASlot:    newX509CASlot("B"),
-				CurrentJWTKeySlot: newJWTKeySlot("A"),
-				NextJWTKeySlot:    newJWTKeySlot("B"),
-				CurrentWITKeySlot: newWITKeySlot("A"),
-				NextWITKeySlot:    newWITKeySlot("B"),
+				CurrentX509CASlot: newX509CASlot("A", keyPool{}),
+				NextX509CASlot:    newX509CASlot("B", keyPool{}),
+				CurrentJWTKeySlot: newJWTKeySlot("A", keyPool{}),
+				NextJWTKeySlot:    newJWTKeySlot("B", keyPool{}),
+				CurrentWITKeySlot: newWITKeySlot("A", keyPool{}),
+				NextWITKeySlot:    newWITKeySlot("B", keyPool{}),
 			},
 			expectLogs: []spiretest.LogEntry{
 				{
@@ -1200,12 +1200,12 @@ func TestJournalLoad(t *testing.T) {
 				},
 			},
 			expectSlots: map[SlotPosition]Slot{
-				CurrentX509CASlot: newX509CASlot("A"),
-				NextX509CASlot:    newX509CASlot("B"),
-				CurrentJWTKeySlot: newJWTKeySlot("A"),
-				NextJWTKeySlot:    newJWTKeySlot("B"),
-				CurrentWITKeySlot: newWITKeySlot("A"),
-				NextWITKeySlot:    newWITKeySlot("B"),
+				CurrentX509CASlot: newX509CASlot("A", keyPool{}),
+				NextX509CASlot:    newX509CASlot("B", keyPool{}),
+				CurrentJWTKeySlot: newJWTKeySlot("A", keyPool{}),
+				NextJWTKeySlot:    newJWTKeySlot("B", keyPool{}),
+				CurrentWITKeySlot: newWITKeySlot("A", keyPool{}),
+				NextWITKeySlot:    newWITKeySlot("B", keyPool{}),
 			},
 			expectLogs: []spiretest.LogEntry{
 				{
@@ -1284,4 +1284,55 @@ func createSelfSigned(ctx context.Context, credBuilder *credtemplate.Builder, km
 	}
 
 	return key, root, nil
+}
+
+func TestKeyPoolJournalID(t *testing.T) {
+	require.Empty(t, keyPool{}.journalID())
+	require.Empty(t, keyPool{prefix: "root"}.journalID())
+	require.Equal(t, "key-pool-2", keyPool{slot: 2}.journalID())
+	require.Equal(t, "key-pool-root-2", keyPool{prefix: "root", slot: 2}.journalID())
+}
+
+func TestKmKeyID(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		pool keyPool
+		x509 string
+		jwt  string
+		wit  string
+	}{
+		{
+			name: "pools disabled",
+			x509: "x509-CA-A",
+			jwt:  "JWT-Signer-A",
+			wit:  "WIT-Signer-A",
+		},
+		{
+			name: "prefix is ignored when pools are disabled",
+			pool: keyPool{prefix: "root"},
+			x509: "x509-CA-A",
+			jwt:  "JWT-Signer-A",
+			wit:  "WIT-Signer-A",
+		},
+		{
+			name: "pool slot without prefix",
+			pool: keyPool{slot: 2},
+			x509: "x509-CA-2-A",
+			jwt:  "JWT-Signer-2-A",
+			wit:  "WIT-Signer-2-A",
+		},
+		{
+			name: "pool slot with prefix",
+			pool: keyPool{prefix: "root", slot: 2},
+			x509: "x509-CA-root-2-A",
+			jwt:  "JWT-Signer-root-2-A",
+			wit:  "WIT-Signer-root-2-A",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.x509, newX509CASlot("A", tt.pool).KmKeyID())
+			require.Equal(t, tt.jwt, newJWTKeySlot("A", tt.pool).KmKeyID())
+			require.Equal(t, tt.wit, newWITKeySlot("A", tt.pool).KmKeyID())
+		})
+	}
 }

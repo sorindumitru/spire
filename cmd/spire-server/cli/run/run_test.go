@@ -854,6 +854,38 @@ func TestNewServerConfig(t *testing.T) {
 			},
 		},
 		{
+			msg: "ca_key_slots_prefix is set along with ca_key_slots",
+			input: func(c *Config) {
+				c.Server.CAKeySlots = 2
+				c.Server.CAKeySlotsPrefix = "root_1-a"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Equal(t, 2, c.CAKeySlots)
+				require.Equal(t, "root_1-a", c.CAKeySlotsPrefix)
+			},
+		},
+		{
+			msg:         "ca_key_slots_prefix without ca_key_slots should return an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.CAKeySlotsPrefix = "root"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "ca_key_slots_prefix with invalid characters should return an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.CAKeySlots = 2
+				c.Server.CAKeySlotsPrefix = "root/1"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
 			msg:         "invalid bind_address should return an error",
 			expectError: true,
 			input: func(c *Config) {

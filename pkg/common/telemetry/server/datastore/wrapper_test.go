@@ -230,6 +230,14 @@ func TestWithMetrics(t *testing.T) {
 			methodName: "FetchCAJournal",
 		},
 		{
+			key:        "datastore.ca_journal.fetch",
+			methodName: "FetchNamedCAJournal",
+		},
+		{
+			key:        "datastore.ca_journal.set",
+			methodName: "SetNamedCAJournal",
+		},
+		{
 			key:        "datastore.ca_journal.prune",
 			methodName: "PruneCAJournals",
 		},
@@ -502,6 +510,14 @@ func (ds *fakeDataStore) SetCAJournal(context.Context, *datastore.CAJournal) (*d
 
 func (ds *fakeDataStore) FetchCAJournal(context.Context, string) (*datastore.CAJournal, error) {
 	return &datastore.CAJournal{}, ds.err
+}
+
+func (ds *fakeDataStore) FetchNamedCAJournal(context.Context, string) (*datastore.CAJournal, error) {
+	return &datastore.CAJournal{}, ds.err
+}
+
+func (ds *fakeDataStore) SetNamedCAJournal(context.Context, string, *datastore.CAJournal, []byte) error {
+	return ds.err
 }
 
 func (ds *fakeDataStore) PruneCAJournals(context.Context, int64) error {

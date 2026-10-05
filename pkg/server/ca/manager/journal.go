@@ -27,6 +27,12 @@ const (
 type journalConfig struct {
 	cat catalog.Catalog
 	log logrus.FieldLogger
+
+	// poolJournalID is the journal ID of the CA journal shared by the
+	// instances assigned to the same key pool slot. It is empty when shared
+	// key pools are disabled, in which case the journal belongs to this
+	// server alone.
+	poolJournalID string
 }
 
 // Journal stores X509 CAs, JWT keys, and WIT keys in the datastore as they are
@@ -38,6 +44,11 @@ type Journal struct {
 	activeX509AuthorityID string
 	caJournalID           uint
 	entries               *journal.Entries
+
+	// generation counts the changes made to the local copy of a shared
+	// journal, so that a snapshot read from the datastore before a change
+	// can be told apart from one read after it.
+	generation uint64
 }
 
 func LoadJournal(ctx context.Context, config *journalConfig) (*Journal, error) {
@@ -55,53 +66,69 @@ func (j *Journal) getEntries() *journal.Entries {
 	return proto.Clone(j.entries).(*journal.Entries)
 }
 
-func (j *Journal) AppendX509CA(ctx context.Context, slotID string, issuedAt time.Time, x509CA *ca.X509CA) error {
+func (j *Journal) getGeneration() uint64 {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return j.generation
+}
+
+func (j *Journal) getCAJournalID() uint {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return j.caJournalID
+}
+
+func (j *Journal) setActiveX509AuthorityID(id string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	j.activeX509AuthorityID = id
+}
 
-	j.entries.X509CAs = append(j.entries.X509CAs, &journal.X509CAEntry{
-		SlotId:              slotID,
-		IssuedAt:            issuedAt.Unix(),
-		NotAfter:            x509CA.NotAfter.Unix(),
-		NotAfterIsEffective: true,
-		Certificate:         x509CA.Certificate.Raw,
-		UpstreamChain:       chainDER(x509CA.UpstreamChain),
-		Status:              journal.Status_PREPARED,
-		AuthorityId:         x509util.SubjectKeyIDToString(x509CA.Certificate.SubjectKeyId),
-		UpstreamAuthorityId: x509util.SubjectKeyIDToString(x509CA.Certificate.AuthorityKeyId),
+func (j *Journal) AppendX509CA(ctx context.Context, slotID string, issuedAt time.Time, x509CA *ca.X509CA) error {
+	return j.update(ctx, func(entries *journal.Entries, activeX509AuthorityID *string) error {
+		entries.X509CAs = append(entries.X509CAs, &journal.X509CAEntry{
+			SlotId:              slotID,
+			IssuedAt:            issuedAt.Unix(),
+			NotAfter:            x509CA.NotAfter.Unix(),
+			NotAfterIsEffective: true,
+			Certificate:         x509CA.Certificate.Raw,
+			UpstreamChain:       chainDER(x509CA.UpstreamChain),
+			Status:              journal.Status_PREPARED,
+			AuthorityId:         x509util.SubjectKeyIDToString(x509CA.Certificate.SubjectKeyId),
+			UpstreamAuthorityId: x509util.SubjectKeyIDToString(x509CA.Certificate.AuthorityKeyId),
+		})
+
+		exceeded := len(entries.X509CAs) - journalCap
+		if exceeded > 0 {
+			entries.X509CAs = slices.Clone(entries.X509CAs[exceeded:])
+		}
+
+		return nil
 	})
-
-	exceeded := len(j.entries.X509CAs) - journalCap
-	if exceeded > 0 {
-		j.entries.X509CAs = slices.Clone(j.entries.X509CAs[exceeded:])
-	}
-
-	return j.save(ctx)
 }
 
 // UpdateX509CAStatus updates a stored X509CA entry to have the given status,
 // updating the CA journal.
 func (j *Journal) UpdateX509CAStatus(ctx context.Context, authorityID string, status journal.Status) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-
-	var found bool
-	for _, entry := range slices.Backward(j.entries.X509CAs) {
-		if authorityID == entry.AuthorityId {
-			found = true
-			entry.Status = status
-			if status == journal.Status_ACTIVE {
-				j.activeX509AuthorityID = activeAuthorityID(entry)
+	return j.update(ctx, func(entries *journal.Entries, activeX509AuthorityID *string) error {
+		var found bool
+		for _, entry := range slices.Backward(entries.X509CAs) {
+			if authorityID == entry.AuthorityId {
+				found = true
+				entry.Status = status
+				if status == journal.Status_ACTIVE {
+					*activeX509AuthorityID = activeAuthorityID(entry)
+				}
+				break
 			}
-			break
 		}
-	}
 
-	if !found {
-		return fmt.Errorf("no journal entry found with authority ID %q", authorityID)
-	}
+		if !found {
+			return fmt.Errorf("no journal entry found with authority ID %q", authorityID)
+		}
 
-	return j.save(ctx)
+		return nil
+	})
 }
 
 // activeAuthorityID returns the authority ID that identifies the CA journal of
@@ -124,115 +151,162 @@ func activeAuthorityID(entry *journal.X509CAEntry) string {
 
 // UpdateX509CAExpirations updates the expiration of stored X509CA entries.
 func (j *Journal) UpdateX509CAExpirations(ctx context.Context, expirations map[string]time.Time) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-
-	for _, entry := range j.entries.X509CAs {
-		if expiration, ok := expirations[string(entry.Certificate)]; ok {
-			entry.NotAfter = expiration.Unix()
-			entry.NotAfterIsEffective = true
+	return j.update(ctx, func(entries *journal.Entries, activeX509AuthorityID *string) error {
+		for _, entry := range entries.X509CAs {
+			if expiration, ok := expirations[string(entry.Certificate)]; ok {
+				entry.NotAfter = expiration.Unix()
+				entry.NotAfterIsEffective = true
+			}
 		}
-	}
 
-	return j.save(ctx)
+		return nil
+	})
 }
 
 func (j *Journal) AppendJWTKey(ctx context.Context, slotID string, issuedAt time.Time, jwtKey *ca.JWTKey) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	return j.update(ctx, func(entries *journal.Entries, activeX509AuthorityID *string) error {
+		pkixBytes, err := x509.MarshalPKIXPublicKey(jwtKey.Signer.Public())
+		if err != nil {
+			return err
+		}
 
-	pkixBytes, err := x509.MarshalPKIXPublicKey(jwtKey.Signer.Public())
-	if err != nil {
-		return err
-	}
+		entries.JwtKeys = append(entries.JwtKeys, &journal.JWTKeyEntry{
+			SlotId:      slotID,
+			IssuedAt:    issuedAt.Unix(),
+			Kid:         jwtKey.Kid,
+			PublicKey:   pkixBytes,
+			NotAfter:    jwtKey.NotAfter.Unix(),
+			Status:      journal.Status_PREPARED,
+			AuthorityId: jwtKey.Kid,
+		})
 
-	j.entries.JwtKeys = append(j.entries.JwtKeys, &journal.JWTKeyEntry{
-		SlotId:      slotID,
-		IssuedAt:    issuedAt.Unix(),
-		Kid:         jwtKey.Kid,
-		PublicKey:   pkixBytes,
-		NotAfter:    jwtKey.NotAfter.Unix(),
-		Status:      journal.Status_PREPARED,
-		AuthorityId: jwtKey.Kid,
+		exceeded := len(entries.JwtKeys) - journalCap
+		if exceeded > 0 {
+			entries.JwtKeys = slices.Clone(entries.JwtKeys[exceeded:])
+		}
+
+		return nil
 	})
-
-	exceeded := len(j.entries.JwtKeys) - journalCap
-	if exceeded > 0 {
-		j.entries.JwtKeys = slices.Clone(j.entries.JwtKeys[exceeded:])
-	}
-
-	return j.save(ctx)
 }
 
 // UpdateJWTKeyStatus updates a stored JWTKey entry to have the given status,
 // updating the CA journal.
 func (j *Journal) UpdateJWTKeyStatus(ctx context.Context, authorityID string, status journal.Status) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-
-	var found bool
-	for _, entry := range slices.Backward(j.entries.JwtKeys) {
-		if authorityID == entry.AuthorityId {
-			found = true
-			entry.Status = status
-			break
+	return j.update(ctx, func(entries *journal.Entries, activeX509AuthorityID *string) error {
+		var found bool
+		for _, entry := range slices.Backward(entries.JwtKeys) {
+			if authorityID == entry.AuthorityId {
+				found = true
+				entry.Status = status
+				break
+			}
 		}
-	}
 
-	if !found {
-		return fmt.Errorf("no journal entry found with authority ID %q", authorityID)
-	}
+		if !found {
+			return fmt.Errorf("no journal entry found with authority ID %q", authorityID)
+		}
 
-	return j.save(ctx)
+		return nil
+	})
 }
 
 func (j *Journal) AppendWITKey(ctx context.Context, slotID string, issuedAt time.Time, witKey *ca.WITKey) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	return j.update(ctx, func(entries *journal.Entries, activeX509AuthorityID *string) error {
+		pkixBytes, err := x509.MarshalPKIXPublicKey(witKey.Signer.Public())
+		if err != nil {
+			return err
+		}
 
-	pkixBytes, err := x509.MarshalPKIXPublicKey(witKey.Signer.Public())
-	if err != nil {
-		return err
-	}
+		entries.WitKeys = append(entries.WitKeys, &journal.WITKeyEntry{
+			SlotId:      slotID,
+			IssuedAt:    issuedAt.Unix(),
+			Kid:         witKey.Kid,
+			PublicKey:   pkixBytes,
+			NotAfter:    witKey.NotAfter.Unix(),
+			Status:      journal.Status_PREPARED,
+			AuthorityId: witKey.Kid,
+		})
 
-	j.entries.WitKeys = append(j.entries.WitKeys, &journal.WITKeyEntry{
-		SlotId:      slotID,
-		IssuedAt:    issuedAt.Unix(),
-		Kid:         witKey.Kid,
-		PublicKey:   pkixBytes,
-		NotAfter:    witKey.NotAfter.Unix(),
-		Status:      journal.Status_PREPARED,
-		AuthorityId: witKey.Kid,
+		exceeded := len(entries.WitKeys) - journalCap
+		if exceeded > 0 {
+			entries.WitKeys = slices.Clone(entries.WitKeys[exceeded:])
+		}
+
+		return nil
 	})
-
-	exceeded := len(j.entries.WitKeys) - journalCap
-	if exceeded > 0 {
-		j.entries.WitKeys = slices.Clone(j.entries.WitKeys[exceeded:])
-	}
-
-	return j.save(ctx)
 }
 
 // UpdateWITKeyStatus updates a stored WITKey entry to have the given status,
 // updating the CA journal.
 func (j *Journal) UpdateWITKeyStatus(ctx context.Context, authorityID string, status journal.Status) error {
+	return j.update(ctx, func(entries *journal.Entries, activeX509AuthorityID *string) error {
+		var found bool
+		for _, entry := range slices.Backward(entries.WitKeys) {
+			if authorityID == entry.AuthorityId {
+				found = true
+				entry.Status = status
+				break
+			}
+		}
+
+		if !found {
+			return fmt.Errorf("no journal entry found with authority ID %q", authorityID)
+		}
+
+		return nil
+	})
+}
+
+// update applies fn to the journal entries and stores the result in the
+// datastore.
+//
+// The journal of a key pool slot is shared with other server instances, so
+// fn is applied to the entries in the datastore rather than to the local
+// copy, which may be missing what the other instances wrote. fn is applied
+// again if another instance changes the journal in the meantime.
+func (j *Journal) update(ctx context.Context, fn func(entries *journal.Entries, activeX509AuthorityID *string) error) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
-	var found bool
-	for _, entry := range slices.Backward(j.entries.WitKeys) {
-		if authorityID == entry.AuthorityId {
-			found = true
-			entry.Status = status
-			break
+	if j.config.poolJournalID == "" {
+		if err := fn(j.entries, &j.activeX509AuthorityID); err != nil {
+			return err
 		}
+		return j.save(ctx)
 	}
 
-	if !found {
-		return fmt.Errorf("no journal entry found with authority ID %q", authorityID)
+	var (
+		entries               *journal.Entries
+		activeX509AuthorityID string
+	)
+	ds := j.config.cat.GetDataStore()
+	err := updateSharedCAJournal(ctx, ds, j.config.poolJournalID, func(caJournal *datastore.CAJournal) (*datastore.CAJournal, error) {
+		entries = new(journal.Entries)
+		if err := proto.Unmarshal(caJournal.Data, entries); err != nil {
+			return nil, fmt.Errorf("unable to unmarshal entries from CA journal record: %w", err)
+		}
+		activeX509AuthorityID = caJournal.ActiveX509AuthorityID
+
+		if err := fn(entries, &activeX509AuthorityID); err != nil {
+			return nil, err
+		}
+
+		data, err := proto.Marshal(entries)
+		if err != nil {
+			return nil, err
+		}
+		caJournal.Data = data
+		caJournal.ActiveX509AuthorityID = activeX509AuthorityID
+		return caJournal, nil
+	})
+	if err != nil {
+		return fmt.Errorf("could not save CA journal in the datastore: %w", err)
 	}
 
-	return j.save(ctx)
+	j.entries = entries
+	j.activeX509AuthorityID = activeX509AuthorityID
+	j.generation++
+	return nil
 }
 
 func (j *Journal) setEntries(entries *journal.Entries) {
@@ -240,6 +314,7 @@ func (j *Journal) setEntries(entries *journal.Entries) {
 	defer j.mu.Unlock()
 
 	j.entries = entries
+	j.generation++
 }
 
 // saveInDatastore saves the provided marshaled entries in the datastore.
@@ -359,9 +434,24 @@ func loadJournalFromDS(ctx context.Context, config *journalConfig) (*Journal, er
 		entries: new(journal.Entries),
 	}
 
-	caJournal, err := j.findCAJournal(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to find CA journal record: %w", err)
+	var (
+		caJournal *datastore.CAJournal
+		err       error
+	)
+	if config.poolJournalID != "" {
+		// The journal of a key pool slot is found by its journal ID, which
+		// every instance assigned to the slot derives in the same way. It is
+		// created empty by the first instance, so that all of them coordinate
+		// through it before any key is prepared.
+		caJournal, err = config.cat.GetDataStore().FetchNamedCAJournal(ctx, config.poolJournalID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load shared CA journal record %q: %w", config.poolJournalID, err)
+		}
+	} else {
+		caJournal, err = j.findCAJournal(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to find CA journal record: %w", err)
+		}
 	}
 	if caJournal == nil {
 		j.config.log.Info("There is not a CA journal record that matches any of the local X509 authority IDs")

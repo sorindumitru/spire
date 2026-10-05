@@ -764,6 +764,78 @@ func (ds *Plugin) FetchCAJournal(ctx context.Context, activeX509AuthorityID stri
 	return caJournal, nil
 }
 
+// FetchNamedCAJournal returns the CA journal that has the given journal ID,
+// creating it empty if it does not exist yet.
+func (ds *Plugin) FetchNamedCAJournal(ctx context.Context, journalID string) (caJournal *datastore.CAJournal, err error) {
+	if journalID == "" {
+		return nil, status.Error(codes.InvalidArgument, "journal ID is required")
+	}
+
+	fetch := func() error {
+		return ds.withReadTx(ctx, func(tx *gorm.DB) error {
+			var model CAJournal
+			err := tx.Find(&model, "journal_id = ?", journalID).Error
+			switch {
+			case errors.Is(err, gorm.ErrRecordNotFound):
+				return nil
+			case err != nil:
+				return sqlcommon.NewWrappedSQLError(err)
+			}
+			caJournal = modelToCAJournal(model)
+			return nil
+		})
+	}
+
+	if err := fetch(); err != nil || caJournal != nil {
+		return caJournal, err
+	}
+
+	// The journal does not exist yet. Another server may create it at the same
+	// time, in which case the unique index on the journal ID lets only one of
+	// them succeed.
+	err = ds.withWriteTx(ctx, func(tx *gorm.DB) error {
+		return sqlcommon.NewWrappedSQLError(tx.Create(&CAJournal{JournalID: journalID}).Error)
+	})
+	if err != nil && status.Code(err) != codes.AlreadyExists {
+		return nil, err
+	}
+
+	if err := fetch(); err != nil {
+		return nil, err
+	}
+	if caJournal == nil {
+		return nil, status.Errorf(codes.Internal, "CA journal %q could not be created", journalID)
+	}
+	return caJournal, nil
+}
+
+// SetNamedCAJournal sets the data and active X509 authority ID of the CA
+// journal that has the given journal ID, provided that its data is still
+// expectedData.
+func (ds *Plugin) SetNamedCAJournal(ctx context.Context, journalID string, caJournal *datastore.CAJournal, expectedData []byte) error {
+	if journalID == "" {
+		return status.Error(codes.InvalidArgument, "journal ID is required")
+	}
+	if err := validateCAJournal(caJournal); err != nil {
+		return err
+	}
+
+	return ds.withReadModifyWriteTx(ctx, func(tx *gorm.DB) error {
+		var model CAJournal
+		if err := tx.Find(&model, "journal_id = ?", journalID).Error; err != nil {
+			return sqlcommon.NewWrappedSQLError(err)
+		}
+		if !bytes.Equal(model.Data, expectedData) {
+			return status.Errorf(codes.Aborted, "CA journal %q was changed by another server", journalID)
+		}
+
+		model.ActiveX509AuthorityID = caJournal.ActiveX509AuthorityID
+		model.Data = caJournal.Data
+		// Write only the columns owned here, leaving journal_id untouched.
+		return sqlcommon.NewWrappedSQLError(tx.Omit("journal_id").Save(&model).Error)
+	})
+}
+
 // ListCAJournalsForTesting returns all the CA journal records, and is meant to
 // be used in tests.
 func (ds *Plugin) ListCAJournalsForTesting(ctx context.Context) (caJournals []*datastore.CAJournal, err error) {
@@ -815,6 +887,11 @@ func (ds *Plugin) pruneCAJournals(tx *gorm.DB, allAuthoritiesExpireBefore int64)
 
 checkAuthorities:
 	for _, model := range caJournals {
+		if model.JournalID != "" {
+			// Journals with a journal ID are looked up by it, also before
+			// they hold any authority, so they are kept.
+			continue
+		}
 		entries := new(journal.Entries)
 		if err := proto.Unmarshal(model.Data, entries); err != nil {
 			return status.Errorf(codes.Internal, "unable to unmarshal entries from CA journal record: %v", err)

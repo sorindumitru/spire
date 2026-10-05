@@ -580,7 +580,12 @@ func (c *Client) GetKeys(ctx context.Context) ([]*KeyEntry, error) {
 		}
 
 		ke, err := c.GetKey(ctx, keyNameStr)
-		if err != nil {
+		switch {
+		case status.Code(err) == codes.NotFound:
+			// The key was deleted after it was listed, e.g. by another server
+			// that shares the keys and rotated it out.
+			continue
+		case err != nil:
 			return nil, err
 		}
 
@@ -596,6 +601,11 @@ func (c *Client) GetKey(ctx context.Context, keyName string) (*KeyEntry, error) 
 	res, err := c.vaultClient.Logical().ReadWithContext(ctx, fmt.Sprintf("/%s/keys/%s", c.ClientParams.TransitEnginePath, keyName))
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to get transit engine key: %v", err)
+	}
+	if res == nil {
+		// Vault responds with a 404, which the client turns into a nil
+		// response, when the key does not exist.
+		return nil, status.Errorf(codes.NotFound, "transit engine key %q not found", keyName)
 	}
 
 	keyType, ok := res.Data["type"]

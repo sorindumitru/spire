@@ -311,6 +311,18 @@ func (w metricsWrapper) FetchCAJournal(ctx context.Context, activeX509AuthorityI
 	return w.ds.FetchCAJournal(ctx, activeX509AuthorityID)
 }
 
+func (w metricsWrapper) FetchNamedCAJournal(ctx context.Context, journalID string) (_ *datastore.CAJournal, err error) {
+	callCounter := StartFetchCAJournal(w.m)
+	defer callCounter.Done(&err)
+	return w.ds.FetchNamedCAJournal(ctx, journalID)
+}
+
+func (w metricsWrapper) SetNamedCAJournal(ctx context.Context, journalID string, caJournal *datastore.CAJournal, expectedData []byte) (err error) {
+	callCounter := StartSetCAJournal(w.m)
+	defer callCounter.Done(&err)
+	return w.ds.SetNamedCAJournal(ctx, journalID, caJournal, expectedData)
+}
+
 func (w metricsWrapper) PruneCAJournals(ctx context.Context, allCAsExpireBefore int64) (err error) {
 	callCounter := StartPruneCAJournalsCall(w.m)
 	defer callCounter.Done(&err)

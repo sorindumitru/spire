@@ -91,8 +91,28 @@ enum Status {
     OLD = 4;
 }
 
+// KeyClaim is held by a server instance while it prepares the key of a slot
+// in a journal that is shared with other instances (see the ca_key_slots
+// server configurable). The other instances wait for the claim to be released
+// or to expire instead of generating the key themselves, since they would be
+// replacing each other's key in the KeyManager.
+message KeyClaim {
+    // The kind of key that is being prepared (e.g. "x509-CA").
+    string kind = 1;
+
+    // Which slot the key is being prepared for.
+    string slot_id = 2;
+
+    // Identifies the server instance that holds the claim.
+    string owner = 3;
+
+    // When the claim expires (unix epoch in seconds)
+    int64 expires_at = 4;
+}
+
 message Entries {
     repeated X509CAEntry x509CAs = 1;
     repeated JWTKeyEntry jwtKeys = 2;
     repeated WITKeyEntry witKeys = 3;
+    repeated KeyClaim claims = 4;
 }

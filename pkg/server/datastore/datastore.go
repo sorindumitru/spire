@@ -80,6 +80,22 @@ type DataStore interface {
 	SetCAJournal(ctx context.Context, caJournal *CAJournal) (*CAJournal, error)
 	FetchCAJournal(ctx context.Context, activeX509AuthorityID string) (*CAJournal, error)
 	PruneCAJournals(ctx context.Context, allCAsExpireBefore int64) error
+
+	// FetchNamedCAJournal returns the CA journal that has the given journal
+	// ID, creating it empty if it does not exist yet.
+	//
+	// Unlike the journals created by SetCAJournal, which belong to a single
+	// server and are found through their active X509 authority, these
+	// journals are shared by the server instances assigned to the same key
+	// pool slot. Journals with a journal ID are not pruned.
+	FetchNamedCAJournal(ctx context.Context, journalID string) (*CAJournal, error)
+
+	// SetNamedCAJournal sets the data and active X509 authority ID of the CA
+	// journal that has the given journal ID, provided that its data is still
+	// expectedData, i.e. that no other server changed the journal since it
+	// was fetched. Otherwise nothing is changed and an error with the Aborted
+	// code is returned.
+	SetNamedCAJournal(ctx context.Context, journalID string, caJournal *CAJournal, expectedData []byte) error
 }
 
 // TestableDataStore extends DataStore with helper methods that are only meant

@@ -5914,6 +5914,167 @@ func (s *Suite) TestFetchCAJournal() {
 	}
 }
 
+// readCAJournal returns the CA journal with the given journal ID, creating it
+// if it does not exist.
+func (s *Suite) readCAJournal(journalID string) *datastore.CAJournal {
+	caJournal, err := s.ds.FetchNamedCAJournal(ctx, journalID)
+	s.Require().NoError(err)
+	s.Require().NotNil(caJournal)
+	return caJournal
+}
+
+func (s *Suite) TestNamedCAJournal() {
+	_, err := s.ds.FetchNamedCAJournal(ctx, "")
+	s.RequireGRPCStatus(err, codes.InvalidArgument, "journal ID is required")
+	err = s.ds.SetNamedCAJournal(ctx, "", &datastore.CAJournal{}, nil)
+	s.RequireGRPCStatus(err, codes.InvalidArgument, "journal ID is required")
+	s.Require().Zero(s.countCAJournals())
+
+	// A journal that does not exist is not created by setting it.
+	err = s.ds.SetNamedCAJournal(ctx, "key-pool-1", &datastore.CAJournal{Data: []byte("first")}, nil)
+	s.Require().Equal(codes.NotFound, status.Code(err))
+	s.Require().Zero(s.countCAJournals())
+
+	// A journal that belongs to a single server is not affected.
+	own, err := s.ds.SetCAJournal(ctx, &datastore.CAJournal{
+		ActiveX509AuthorityID: "x509-authority-own",
+		Data:                  []byte("own"),
+	})
+	s.Require().NoError(err)
+
+	// The journal is created empty the first time it is asked for.
+	created := s.readCAJournal("key-pool-1")
+	s.Require().NotZero(created.ID)
+	s.Require().NotEqual(own.ID, created.ID)
+	s.Require().Empty(created.Data)
+	s.Require().Empty(created.ActiveX509AuthorityID)
+	s.Require().Equal(2, s.countCAJournals())
+	s.Require().Equal(created, s.readCAJournal("key-pool-1"))
+	s.Require().Equal(2, s.countCAJournals())
+
+	s.T().Run("journal is set when it was not changed", func(t *testing.T) {
+		// The journal is empty to begin with.
+		err := s.ds.SetNamedCAJournal(ctx, "key-pool-1", &datastore.CAJournal{
+			ActiveX509AuthorityID: "x509-authority-1",
+			Data:                  []byte("first"),
+		}, created.Data)
+		require.NoError(t, err)
+
+		err = s.ds.SetNamedCAJournal(ctx, "key-pool-1", &datastore.CAJournal{
+			ActiveX509AuthorityID: "x509-authority-2",
+			Data:                  []byte("second"),
+		}, []byte("first"))
+		require.NoError(t, err)
+
+		require.Equal(t, &datastore.CAJournal{
+			ID:                    created.ID,
+			ActiveX509AuthorityID: "x509-authority-2",
+			Data:                  []byte("second"),
+		}, s.readCAJournal("key-pool-1"))
+		require.Equal(t, 2, s.countCAJournals())
+	})
+
+	s.T().Run("journal is not set when it was changed", func(t *testing.T) {
+		for _, expectedData := range [][]byte{nil, []byte("first"), []byte("second-")} {
+			err := s.ds.SetNamedCAJournal(ctx, "key-pool-1", &datastore.CAJournal{
+				ActiveX509AuthorityID: "x509-authority-3",
+				Data:                  []byte("third"),
+			}, expectedData)
+			require.Equal(t, codes.Aborted, status.Code(err), "expected data %q", expectedData)
+		}
+
+		require.Equal(t, &datastore.CAJournal{
+			ID:                    created.ID,
+			ActiveX509AuthorityID: "x509-authority-2",
+			Data:                  []byte("second"),
+		}, s.readCAJournal("key-pool-1"))
+	})
+
+	s.T().Run("only one of the servers changing the journal succeeds", func(t *testing.T) {
+		const servers = 8
+		errs := make(chan error, servers)
+		for i := range servers {
+			go func() {
+				errs <- s.ds.SetNamedCAJournal(ctx, "key-pool-1", &datastore.CAJournal{
+					Data: fmt.Appendf(nil, "third-%d", i),
+				}, []byte("second"))
+			}()
+		}
+
+		succeeded := 0
+		for range servers {
+			err := <-errs
+			if err == nil {
+				succeeded++
+				continue
+			}
+			require.Equal(t, codes.Aborted, status.Code(err), "unexpected error: %v", err)
+		}
+		require.Equal(t, 1, succeeded)
+		require.Regexp(t, "^third-[0-7]$", string(s.readCAJournal("key-pool-1").Data))
+	})
+
+	s.T().Run("journal ID is kept when the journal is updated", func(t *testing.T) {
+		_, err := s.ds.SetCAJournal(ctx, &datastore.CAJournal{
+			ID:                    created.ID,
+			ActiveX509AuthorityID: "x509-authority-4",
+			Data:                  []byte("fourth"),
+		})
+		require.NoError(t, err)
+		require.Equal(t, &datastore.CAJournal{
+			ID:                    created.ID,
+			ActiveX509AuthorityID: "x509-authority-4",
+			Data:                  []byte("fourth"),
+		}, s.readCAJournal("key-pool-1"))
+	})
+
+	s.T().Run("another journal ID gets another journal", func(t *testing.T) {
+		other := s.readCAJournal("key-pool-2")
+		require.NotEqual(t, created.ID, other.ID)
+		require.Empty(t, other.Data)
+		require.Equal(t, []byte("fourth"), s.readCAJournal("key-pool-1").Data)
+	})
+
+	// The journal that belongs to a single server was left alone.
+	fetched, err := s.ds.FetchCAJournal(ctx, "x509-authority-own")
+	s.Require().NoError(err)
+	s.Require().Equal(own, fetched)
+}
+
+func (s *Suite) TestPruneCAJournalsKeepsJournalsWithJournalID() {
+	// A journal with a journal ID is kept while it is empty and once all of
+	// its authorities have expired.
+	empty := s.readCAJournal("key-pool-1")
+
+	now := time.Now()
+	data, err := proto.Marshal(&journal.Entries{
+		X509CAs: []*journal.X509CAEntry{{NotAfter: now.Add(-time.Hour).Unix()}},
+	})
+	s.Require().NoError(err)
+
+	s.readCAJournal("key-pool-2")
+	err = s.ds.SetNamedCAJournal(ctx, "key-pool-2", &datastore.CAJournal{
+		ActiveX509AuthorityID: "x509-authority-1",
+		Data:                  data,
+	}, nil)
+	s.Require().NoError(err)
+	expired := s.readCAJournal("key-pool-2")
+
+	_, err = s.ds.SetCAJournal(ctx, &datastore.CAJournal{ActiveX509AuthorityID: "x509-authority-2", Data: data})
+	s.Require().NoError(err)
+	s.Require().Equal(3, s.countCAJournals())
+
+	s.Require().NoError(s.ds.PruneCAJournals(ctx, now.Unix()))
+	s.Require().Equal(2, s.countCAJournals())
+
+	own, err := s.ds.FetchCAJournal(ctx, "x509-authority-2")
+	s.Require().NoError(err)
+	s.Require().Nil(own)
+	s.Require().Equal(empty, s.readCAJournal("key-pool-1"))
+	s.Require().Equal(expired, s.readCAJournal("key-pool-2"))
+	s.Require().Equal(2, s.countCAJournals())
+}
+
 func (s *Suite) TestPruneCAJournal() {
 	now := time.Now()
 	t := now.Add(time.Hour)
