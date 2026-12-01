@@ -192,11 +192,11 @@ func (h *Handler) ValidateJWTSVID(ctx context.Context, req *workload.ValidateJWT
 	start := time.Now()
 	log := rpccontext.Logger(ctx)
 	if req.Audience == "" {
-		log.Error("Missing required audience parameter")
+		log.Debug("Missing required audience parameter")
 		return nil, status.Error(codes.InvalidArgument, "audience must be specified")
 	}
 	if req.Svid == "" {
-		log.Error("Missing required svid parameter")
+		log.Debug("Missing required svid parameter")
 		return nil, status.Error(codes.InvalidArgument, "svid must be specified")
 	}
 
@@ -218,7 +218,7 @@ func (h *Handler) ValidateJWTSVID(ctx context.Context, req *workload.ValidateJWT
 
 	id, claims, err := jwtsvid.ValidateToken(ctx, req.Svid, keyStore, []string{req.Audience})
 	if err != nil {
-		log.WithError(err).Warn("Failed to validate JWT")
+		log.WithError(err).Debug("Failed to validate JWT")
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	log.WithField(telemetry.SPIFFEID, id).Debug("Successfully validated JWT")
