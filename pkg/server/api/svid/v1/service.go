@@ -29,6 +29,7 @@ import (
 	"github.com/spiffe/spire/pkg/server/ca"
 	"github.com/spiffe/spire/pkg/server/credtemplate"
 	"github.com/spiffe/spire/pkg/server/datastore"
+	"github.com/spiffe/spire/pkg/server/plugin/credentialcomposer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -178,7 +179,7 @@ func (s *Service) MintJWTSVID(ctx context.Context, req *svidv1.MintJWTSVIDReques
 
 	fields := s.fieldsFromJWTSvidParams(ctx, req.Id, req.Audience, req.Ttl)
 	rpccontext.AddRPCAuditFields(ctx, fields)
-	jwtsvid, err := s.mintJWTSVID(ctx, req.Id, req.Audience, req.Ttl, false)
+	jwtsvid, err := s.mintJWTSVID(ctx, req.Id, req.Audience, req.Ttl, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -232,10 +233,15 @@ func (s *Service) BatchNewX509SVID(ctx context.Context, req *svidv1.BatchNewX509
 		return nil, err
 	}
 
+	node, err := s.callerAgent(ctx, log)
+	if err != nil {
+		return nil, err
+	}
+
 	var results []*svidv1.BatchNewX509SVIDResponse_Result
 	for _, svidParam := range req.Params {
 		//  Create new SVID
-		r := s.newX509SVID(ctx, svidParam, entriesMap)
+		r := s.newX509SVID(ctx, svidParam, entriesMap, node)
 		results = append(results, r)
 		spiffeID := ""
 		if r.Svid != nil {
@@ -276,8 +282,25 @@ func (s *Service) findEntries(ctx context.Context, log logrus.FieldLogger, entri
 	return foundEntries, nil
 }
 
+// callerAgent returns the calling agent's ID and selectors.
+func (s *Service) callerAgent(ctx context.Context, log logrus.FieldLogger) (*credentialcomposer.Agent, error) {
+	callerID, ok := rpccontext.CallerID(ctx)
+	if !ok {
+		return nil, commonapi.MakeErr(log, codes.Internal, "caller ID missing from request context", nil)
+	}
+
+	selectors, err := s.ef.LookupAgentSelectors(ctx, callerID)
+	if err != nil {
+		return nil, commonapi.MakeErr(log, codes.Internal, "failed to fetch agent selectors", err)
+	}
+	return &credentialcomposer.Agent{
+		ID:        callerID,
+		Selectors: selectors,
+	}, nil
+}
+
 // newX509SVID creates an X509-SVID using data from registration entry and key from CSR
-func (s *Service) newX509SVID(ctx context.Context, param *svidv1.NewX509SVIDParams, entries map[string]api.ReadOnlyEntry) *svidv1.BatchNewX509SVIDResponse_Result {
+func (s *Service) newX509SVID(ctx context.Context, param *svidv1.NewX509SVIDParams, entries map[string]api.ReadOnlyEntry, node *credentialcomposer.Agent) *svidv1.BatchNewX509SVIDResponse_Result {
 	log := rpccontext.Logger(ctx)
 
 	switch {
@@ -327,6 +350,7 @@ func (s *Service) newX509SVID(ctx context.Context, param *svidv1.NewX509SVIDPara
 		PublicKey: csr.PublicKey,
 		DNSNames:  entry.GetDnsNames(),
 		TTL:       time.Duration(entry.GetX509SvidTtl()) * time.Second,
+		Agent:     node,
 	})
 	if err != nil {
 		return &svidv1.BatchNewX509SVIDResponse_Result{
@@ -349,7 +373,7 @@ func (s *Service) newX509SVID(ctx context.Context, param *svidv1.NewX509SVIDPara
 	}
 }
 
-func (s *Service) mintJWTSVID(ctx context.Context, protoID *types.SPIFFEID, audience []string, ttl int32, includeJTI bool) (*types.JWTSVID, error) {
+func (s *Service) mintJWTSVID(ctx context.Context, protoID *types.SPIFFEID, audience []string, ttl int32, includeJTI bool, node *credentialcomposer.Agent) (*types.JWTSVID, error) {
 	log := rpccontext.Logger(ctx)
 
 	id, err := api.TrustDomainWorkloadIDFromProto(ctx, s.td, protoID)
@@ -371,6 +395,7 @@ func (s *Service) mintJWTSVID(ctx context.Context, protoID *types.SPIFFEID, audi
 		TTL:        time.Duration(ttl) * time.Second,
 		Audience:   audience,
 		IncludeJTI: includeJTI,
+		Agent:      node,
 	})
 	if err != nil {
 		return nil, commonapi.MakeErr(log, codes.Internal, "failed to sign JWT-SVID", err)
@@ -428,7 +453,11 @@ func (s *Service) NewJWTSVID(ctx context.Context, req *svidv1.NewJWTSVIDRequest)
 	if attrs := entry.GetAdditionalAttributes(); attrs != nil {
 		includeJTI = attrs.GetJwtSvidIncludeJti()
 	}
-	jwtsvid, err := s.mintJWTSVID(ctx, entry.GetSpiffeId(), req.Audience, entry.GetJwtSvidTtl(), includeJTI)
+	node, err := s.callerAgent(ctx, log)
+	if err != nil {
+		return nil, err
+	}
+	jwtsvid, err := s.mintJWTSVID(ctx, entry.GetSpiffeId(), req.Audience, entry.GetJwtSvidTtl(), includeJTI, node)
 	if err != nil {
 		return nil, err
 	}

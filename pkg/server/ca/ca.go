@@ -23,6 +23,7 @@ import (
 	"github.com/spiffe/spire/pkg/common/x509util"
 	"github.com/spiffe/spire/pkg/server/credtemplate"
 	"github.com/spiffe/spire/pkg/server/credvalidator"
+	"github.com/spiffe/spire/pkg/server/plugin/credentialcomposer"
 )
 
 const (
@@ -65,6 +66,9 @@ type AgentX509SVIDParams struct {
 
 	// SPIFFE ID of the agent
 	SPIFFEID spiffeid.ID
+
+	// Agent on whose behalf the SVID is minted, if any.
+	Agent *credentialcomposer.Agent
 }
 
 // WorkloadX509SVIDParams are parameters relevant to workload X509-SVID creation
@@ -85,6 +89,9 @@ type WorkloadX509SVIDParams struct {
 
 	// Subject of the SVID. Default subject is used if it is empty.
 	Subject pkix.Name
+
+	// Agent on whose behalf the SVID is minted, if any.
+	Agent *credentialcomposer.Agent
 }
 
 // WorkloadJWTSVIDParams are parameters relevant to workload JWT-SVID creation
@@ -102,6 +109,9 @@ type WorkloadJWTSVIDParams struct {
 	// IncludeJTI, when true, instructs the CA to include a unique "jti" (JWT ID)
 	// claim in the issued token.
 	IncludeJTI bool
+
+	// Agent on whose behalf the SVID is minted, if any.
+	Agent *credentialcomposer.Agent
 }
 
 // WorkloadWITSVIDParams are parameters relevant to workload WIT-SVID creation
@@ -320,6 +330,7 @@ func (ca *CA) SignAgentX509SVID(ctx context.Context, params AgentX509SVIDParams)
 		PublicKey:     params.PublicKey,
 		SPIFFEID:      params.SPIFFEID,
 		ExpirationCap: x509CA.NotAfter,
+		Agent:         params.Agent,
 	})
 	if err != nil {
 		return nil, err
@@ -351,6 +362,7 @@ func (ca *CA) SignWorkloadX509SVID(ctx context.Context, params WorkloadX509SVIDP
 		TTL:           params.TTL,
 		Subject:       params.Subject,
 		ExpirationCap: x509CA.NotAfter,
+		Agent:         params.Agent,
 	})
 	if err != nil {
 		return nil, err
@@ -380,6 +392,7 @@ func (ca *CA) SignWorkloadJWTSVID(ctx context.Context, params WorkloadJWTSVIDPar
 		TTL:           params.TTL,
 		ExpirationCap: jwtKey.NotAfter,
 		IncludeJTI:    params.IncludeJTI,
+		Agent:         params.Agent,
 	})
 	if err != nil {
 		return "", err

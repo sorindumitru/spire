@@ -9,6 +9,7 @@ import (
 	"github.com/andres-erbsen/clock"
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
 	"github.com/spiffe/spire/pkg/server/api"
 	"github.com/spiffe/spire/pkg/server/cache/entrycache"
 	"github.com/spiffe/spire/pkg/server/datastore"
@@ -58,6 +59,18 @@ func (a *AuthorizedEntryFetcherWithFullCache) FetchAuthorizedEntries(_ context.C
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.cache.GetAuthorizedEntries(agentID), nil
+}
+
+func (a *AuthorizedEntryFetcherWithFullCache) LookupAgentSelectors(ctx context.Context, agentID spiffeid.ID) ([]*types.Selector, error) {
+	return fetchAgentSelectors(ctx, a.ds, agentID)
+}
+
+func fetchAgentSelectors(ctx context.Context, ds datastore.DataStore, agentID spiffeid.ID) ([]*types.Selector, error) {
+	selectors, err := ds.GetNodeSelectors(ctx, agentID.String(), datastore.RequireCurrent)
+	if err != nil {
+		return nil, err
+	}
+	return api.ProtoFromSelectors(selectors), nil
 }
 
 // RunRebuildCacheTask starts a ticker which rebuilds the in-memory entry cache.

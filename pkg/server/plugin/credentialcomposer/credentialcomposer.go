@@ -7,6 +7,7 @@ import (
 	"crypto/x509/pkix"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
 	"github.com/spiffe/spire/pkg/common/catalog"
 )
 
@@ -15,9 +16,15 @@ type CredentialComposer interface {
 
 	ComposeServerX509CA(ctx context.Context, attributes X509CAAttributes) (X509CAAttributes, error)
 	ComposeServerX509SVID(ctx context.Context, attributes X509SVIDAttributes) (X509SVIDAttributes, error)
-	ComposeAgentX509SVID(ctx context.Context, id spiffeid.ID, publicKey crypto.PublicKey, attributes X509SVIDAttributes) (X509SVIDAttributes, error)
-	ComposeWorkloadX509SVID(ctx context.Context, id spiffeid.ID, publicKey crypto.PublicKey, attributes X509SVIDAttributes) (X509SVIDAttributes, error)
-	ComposeWorkloadJWTSVID(ctx context.Context, id spiffeid.ID, attributes JWTSVIDAttributes) (JWTSVIDAttributes, error)
+	ComposeAgentX509SVID(ctx context.Context, id spiffeid.ID, publicKey crypto.PublicKey, node *Agent, attributes X509SVIDAttributes) (X509SVIDAttributes, error)
+	ComposeWorkloadX509SVID(ctx context.Context, id spiffeid.ID, publicKey crypto.PublicKey, node *Agent, attributes X509SVIDAttributes) (X509SVIDAttributes, error)
+	ComposeWorkloadJWTSVID(ctx context.Context, id spiffeid.ID, node *Agent, attributes JWTSVIDAttributes) (JWTSVIDAttributes, error)
+}
+
+// Agent on whose behalf an SVID is minted.
+type Agent struct {
+	ID        spiffeid.ID
+	Selectors []*types.Selector
 }
 
 type X509CAAttributes struct {

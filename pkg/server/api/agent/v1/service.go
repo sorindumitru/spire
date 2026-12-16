@@ -25,6 +25,7 @@ import (
 	"github.com/spiffe/spire/pkg/server/ca"
 	"github.com/spiffe/spire/pkg/server/catalog"
 	"github.com/spiffe/spire/pkg/server/datastore"
+	"github.com/spiffe/spire/pkg/server/plugin/credentialcomposer"
 	"github.com/spiffe/spire/pkg/server/plugin/nodeattestor"
 	"github.com/spiffe/spire/proto/spire/common"
 	"google.golang.org/grpc"
@@ -375,14 +376,16 @@ func (s *Service) AttestAgent(stream agentv1.Agent_AttestAgentServer) error {
 		return commonapi.MakeErr(log, codes.PermissionDenied, "failed to attest: agent is banned", nil)
 	}
 
+	selectors := selector.Dedupe(attestResult.Selectors)
+
 	// parse and sign CSR
-	svid, err := s.signSvid(ctx, agentID, params.Params.Csr, log)
+	svid, err := s.signSvid(ctx, agentID, params.Params.Csr, api.ProtoFromSelectors(selectors), log)
 	if err != nil {
 		return err
 	}
 
-	// dedupe and store node selectors
-	err = s.ds.SetNodeSelectors(ctx, agentID.String(), selector.Dedupe(attestResult.Selectors))
+	// store node selectors
+	err = s.ds.SetNodeSelectors(ctx, agentID.String(), selectors)
 	if err != nil {
 		return commonapi.MakeErr(log, codes.Internal, "failed to update selectors", err)
 	}
@@ -466,7 +469,12 @@ func (s *Service) RenewAgent(ctx context.Context, req *agentv1.RenewAgentRequest
 		return nil, commonapi.MakeErr(log, codes.InvalidArgument, "missing CSR", nil)
 	}
 
-	agentSVID, err := s.signSvid(ctx, callerID, req.Params.Csr, log)
+	selectors, err := s.getSelectorsFromAgentID(ctx, callerID.String())
+	if err != nil {
+		return nil, commonapi.MakeErr(log, codes.Internal, "failed to get agent selectors", err)
+	}
+
+	agentSVID, err := s.signSvid(ctx, callerID, req.Params.Csr, selectors, log)
 	if err != nil {
 		return nil, err
 	}
@@ -632,7 +640,7 @@ func (s *Service) updateAttestedNode(ctx context.Context, node *common.AttestedN
 	}
 }
 
-func (s *Service) signSvid(ctx context.Context, agentID spiffeid.ID, csr []byte, log logrus.FieldLogger) ([]*x509.Certificate, error) {
+func (s *Service) signSvid(ctx context.Context, agentID spiffeid.ID, csr []byte, selectors []*types.Selector, log logrus.FieldLogger) ([]*x509.Certificate, error) {
 	parsedCsr, err := x509.ParseCertificateRequest(csr)
 	if err != nil {
 		return nil, commonapi.MakeErr(log, codes.InvalidArgument, "failed to parse CSR", err)
@@ -645,6 +653,10 @@ func (s *Service) signSvid(ctx context.Context, agentID spiffeid.ID, csr []byte,
 	x509Svid, err := s.ca.SignAgentX509SVID(ctx, ca.AgentX509SVIDParams{
 		SPIFFEID:  agentID,
 		PublicKey: parsedCsr.PublicKey,
+		Agent: &credentialcomposer.Agent{
+			ID:        agentID,
+			Selectors: selectors,
+		},
 	})
 	if err != nil {
 		return nil, commonapi.MakeErr(log, codes.Internal, "failed to sign X509 SVID", err)

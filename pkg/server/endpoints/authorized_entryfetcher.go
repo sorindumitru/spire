@@ -9,6 +9,7 @@ import (
 	"github.com/andres-erbsen/clock"
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/server/api"
 	"github.com/spiffe/spire/pkg/server/authorizedentries"
@@ -81,6 +82,18 @@ func (a *AuthorizedEntryFetcherEvents) FetchAuthorizedEntries(_ context.Context,
 	a.mu.RUnlock()
 
 	return cache.GetAuthorizedEntries(agentID), nil
+}
+
+func (a *AuthorizedEntryFetcherEvents) LookupAgentSelectors(ctx context.Context, agentID spiffeid.ID) ([]*types.Selector, error) {
+	a.mu.RLock()
+	cache := a.cache
+	a.mu.RUnlock()
+
+	if selectors, ok := cache.GetAgentSelectors(agentID); ok {
+		return selectors, nil
+	}
+	// Cache may lag behind a recent attestation.
+	return fetchAgentSelectors(ctx, a.c.ds, agentID)
 }
 
 // RunUpdateCacheTask starts a ticker which rebuilds the in-memory entry cache.

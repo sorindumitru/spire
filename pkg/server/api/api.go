@@ -20,6 +20,8 @@ type AuthorizedEntryFetcher interface {
 	// FetchAuthorizedEntries fetches the entries that the specified
 	// SPIFFE ID is authorized for
 	FetchAuthorizedEntries(ctx context.Context, id spiffeid.ID) ([]ReadOnlyEntry, error)
+	// LookupAgentSelectors returns the selectors of the specified agent
+	LookupAgentSelectors(ctx context.Context, agentID spiffeid.ID) ([]*types.Selector, error)
 }
 
 type AttestedNodeCache interface {

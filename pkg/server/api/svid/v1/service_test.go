@@ -32,7 +32,9 @@ import (
 	"github.com/spiffe/spire/pkg/server/api/rpccontext"
 	svid "github.com/spiffe/spire/pkg/server/api/svid/v1"
 	"github.com/spiffe/spire/pkg/server/datastore"
+	"github.com/spiffe/spire/pkg/server/plugin/credentialcomposer"
 	"github.com/spiffe/spire/proto/spire/common"
+	"github.com/spiffe/spire/test/fakes/fakecredentialcomposer"
 	"github.com/spiffe/spire/test/fakes/fakedatastore"
 	"github.com/spiffe/spire/test/fakes/fakeserverca"
 	"github.com/spiffe/spire/test/grpctest"
@@ -2238,6 +2240,89 @@ func TestServiceBatchNewX509SVID(t *testing.T) {
 	}
 }
 
+func TestServiceAgentPassedToCredentialComposer(t *testing.T) {
+	cc := &fakecredentialcomposer.Recorder{}
+	test := setupServiceTestWithCAOptions(t, &fakeserverca.Options{
+		CredentialComposers: []credentialcomposer.CredentialComposer{cc},
+	})
+	defer test.Cleanup()
+
+	entry := &types.Entry{
+		Id:       "workload",
+		ParentId: api.ProtoFromID(agentID),
+		SpiffeId: &types.SPIFFEID{TrustDomain: "example.org", Path: "/workload"},
+	}
+	selectors := []*types.Selector{{Type: "type", Value: "value"}}
+	test.ef.entries = []*types.Entry{entry}
+	test.ef.selectors = selectors
+	expectedNode := &credentialcomposer.Agent{ID: agentID, Selectors: selectors}
+	ctx := context.Background()
+	test.rateLimiter.count = 1
+
+	t.Run("BatchNewX509SVID", func(t *testing.T) {
+		test.withCallerID = true
+		resp, err := test.client.BatchNewX509SVID(ctx, &svidv1.BatchNewX509SVIDRequest{
+			Params: []*svidv1.NewX509SVIDParams{
+				{EntryId: entry.Id, Csr: createCSR(t, &x509.CertificateRequest{})},
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Results, 1)
+		require.Equal(t, int32(codes.OK), resp.Results[0].Status.Code)
+		nodes := cc.WorkloadX509SVIDNodes()
+		require.Len(t, nodes, 1)
+		require.Equal(t, expectedNode.ID, nodes[0].ID)
+		spiretest.AssertProtoListEqual(t, expectedNode.Selectors, nodes[0].Selectors)
+	})
+
+	t.Run("NewJWTSVID", func(t *testing.T) {
+		test.withCallerID = true
+		_, err := test.client.NewJWTSVID(ctx, &svidv1.NewJWTSVIDRequest{
+			EntryId:  entry.Id,
+			Audience: []string{"AUDIENCE"},
+		})
+		require.NoError(t, err)
+		nodes := cc.WorkloadJWTSVIDNodes()
+		require.Len(t, nodes, 1)
+		require.Equal(t, expectedNode.ID, nodes[0].ID)
+		spiretest.AssertProtoListEqual(t, expectedNode.Selectors, nodes[0].Selectors)
+	})
+
+	t.Run("MintJWTSVID has no attested node", func(t *testing.T) {
+		test.withCallerID = false
+		_, err := test.client.MintJWTSVID(ctx, &svidv1.MintJWTSVIDRequest{
+			Id:       entry.SpiffeId,
+			Audience: []string{"AUDIENCE"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, []*credentialcomposer.Agent{nil}, cc.WorkloadJWTSVIDNodes())
+	})
+
+	t.Run("MintX509SVID has no attested node", func(t *testing.T) {
+		test.withCallerID = false
+		_, err := test.client.MintX509SVID(ctx, &svidv1.MintX509SVIDRequest{
+			Csr: createCSR(t, &x509.CertificateRequest{
+				URIs: []*url.URL{spiffeid.RequireFromString("spiffe://example.org/workload").URL()},
+			}),
+		})
+		require.NoError(t, err)
+		require.Equal(t, []*credentialcomposer.Agent{nil}, cc.WorkloadX509SVIDNodes())
+	})
+
+	t.Run("selector lookup fails", func(t *testing.T) {
+		test.withCallerID = true
+		test.ef.selectorsErr = "oh no"
+		defer func() { test.ef.selectorsErr = "" }()
+		_, err := test.client.BatchNewX509SVID(ctx, &svidv1.BatchNewX509SVIDRequest{
+			Params: []*svidv1.NewX509SVIDParams{
+				{EntryId: entry.Id, Csr: createCSR(t, &x509.CertificateRequest{})},
+			},
+		})
+		spiretest.RequireGRPCStatusContains(t, err, codes.Internal, "failed to fetch agent selectors")
+		require.Empty(t, cc.WorkloadX509SVIDNodes())
+	})
+}
+
 func TestServiceBatchNewWITSVID(t *testing.T) {
 	test := setupServiceTest(t)
 	defer test.Cleanup()
@@ -3219,8 +3304,12 @@ func (c *serviceTest) Cleanup() {
 }
 
 func setupServiceTest(t *testing.T) *serviceTest {
+	return setupServiceTestWithCAOptions(t, &fakeserverca.Options{})
+}
+
+func setupServiceTestWithCAOptions(t *testing.T, caOptions *fakeserverca.Options) *serviceTest {
 	trustDomain := spiffeid.RequireTrustDomainFromString("example.org")
-	ca := fakeserverca.New(t, trustDomain, &fakeserverca.Options{})
+	ca := fakeserverca.New(t, trustDomain, caOptions)
 	ef := &entryFetcher{}
 	downstream := &entryFetcher{}
 	ds := fakedatastore.New(t)
@@ -3340,8 +3429,20 @@ func verifyWITSVIDResponse(t *testing.T, svid *types.WITSVID, id spiffeid.ID, is
 }
 
 type entryFetcher struct {
-	err     string
-	entries []*types.Entry
+	err          string
+	entries      []*types.Entry
+	selectors    []*types.Selector
+	selectorsErr string
+}
+
+func (f *entryFetcher) LookupAgentSelectors(_ context.Context, id spiffeid.ID) ([]*types.Selector, error) {
+	if f.selectorsErr != "" {
+		return nil, errors.New(f.selectorsErr)
+	}
+	if id != agentID {
+		return nil, errors.New("unexpected agent ID")
+	}
+	return f.selectors, nil
 }
 
 func (f *entryFetcher) LookupAuthorizedEntries(ctx context.Context, agentID spiffeid.ID, _ map[string]struct{}) (map[string]api.ReadOnlyEntry, error) {

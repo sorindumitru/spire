@@ -21,6 +21,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
 	credentialcomposerv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/plugin/server/credentialcomposer/v1"
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/x509util"
@@ -1451,15 +1452,15 @@ func (badCC) ComposeServerX509SVID(context.Context, credentialcomposer.X509SVIDA
 	return credentialcomposer.X509SVIDAttributes{}, errors.New("oh no")
 }
 
-func (badCC) ComposeAgentX509SVID(context.Context, spiffeid.ID, crypto.PublicKey, credentialcomposer.X509SVIDAttributes) (credentialcomposer.X509SVIDAttributes, error) {
+func (badCC) ComposeAgentX509SVID(context.Context, spiffeid.ID, crypto.PublicKey, *credentialcomposer.Agent, credentialcomposer.X509SVIDAttributes) (credentialcomposer.X509SVIDAttributes, error) {
 	return credentialcomposer.X509SVIDAttributes{}, errors.New("oh no")
 }
 
-func (badCC) ComposeWorkloadX509SVID(context.Context, spiffeid.ID, crypto.PublicKey, credentialcomposer.X509SVIDAttributes) (credentialcomposer.X509SVIDAttributes, error) {
+func (badCC) ComposeWorkloadX509SVID(context.Context, spiffeid.ID, crypto.PublicKey, *credentialcomposer.Agent, credentialcomposer.X509SVIDAttributes) (credentialcomposer.X509SVIDAttributes, error) {
 	return credentialcomposer.X509SVIDAttributes{}, errors.New("oh no")
 }
 
-func (badCC) ComposeWorkloadJWTSVID(context.Context, spiffeid.ID, credentialcomposer.JWTSVIDAttributes) (credentialcomposer.JWTSVIDAttributes, error) {
+func (badCC) ComposeWorkloadJWTSVID(context.Context, spiffeid.ID, *credentialcomposer.Agent, credentialcomposer.JWTSVIDAttributes) (credentialcomposer.JWTSVIDAttributes, error) {
 	return credentialcomposer.JWTSVIDAttributes{}, errors.New("oh no")
 }
 
@@ -1495,15 +1496,15 @@ func (cc fakeCC) ComposeServerX509SVID(_ context.Context, attributes credentialc
 	return cc.overrideX509SVIDAttributes(attributes), nil
 }
 
-func (cc fakeCC) ComposeAgentX509SVID(_ context.Context, _ spiffeid.ID, _ crypto.PublicKey, attributes credentialcomposer.X509SVIDAttributes) (credentialcomposer.X509SVIDAttributes, error) {
+func (cc fakeCC) ComposeAgentX509SVID(_ context.Context, _ spiffeid.ID, _ crypto.PublicKey, _ *credentialcomposer.Agent, attributes credentialcomposer.X509SVIDAttributes) (credentialcomposer.X509SVIDAttributes, error) {
 	return cc.overrideX509SVIDAttributes(attributes), nil
 }
 
-func (cc fakeCC) ComposeWorkloadX509SVID(_ context.Context, _ spiffeid.ID, _ crypto.PublicKey, attributes credentialcomposer.X509SVIDAttributes) (credentialcomposer.X509SVIDAttributes, error) {
+func (cc fakeCC) ComposeWorkloadX509SVID(_ context.Context, _ spiffeid.ID, _ crypto.PublicKey, _ *credentialcomposer.Agent, attributes credentialcomposer.X509SVIDAttributes) (credentialcomposer.X509SVIDAttributes, error) {
 	return cc.overrideX509SVIDAttributes(attributes), nil
 }
 
-func (cc fakeCC) ComposeWorkloadJWTSVID(_ context.Context, _ spiffeid.ID, attributes credentialcomposer.JWTSVIDAttributes) (credentialcomposer.JWTSVIDAttributes, error) {
+func (cc fakeCC) ComposeWorkloadJWTSVID(_ context.Context, _ spiffeid.ID, _ *credentialcomposer.Agent, attributes credentialcomposer.JWTSVIDAttributes) (credentialcomposer.JWTSVIDAttributes, error) {
 	attributes.Claims["foo"] = cc.applySuffix("VALUE")
 	if !cc.onlyFoo {
 		attributes.Claims["bar"] = cc.applySuffix("VALUE")
@@ -1569,4 +1570,60 @@ func mustMLDSA65PublicKey() crypto.PublicKey {
 		panic(err)
 	}
 	return key.Public()
+}
+
+func TestComposersReceiveAgent(t *testing.T) {
+	node := &credentialcomposer.Agent{
+		ID:        agentID,
+		Selectors: []*types.Selector{{Type: "type", Value: "value"}},
+	}
+	cc := &recordingCC{}
+	testBuilder(t, func(config *credtemplate.Config) {
+		config.CredentialComposers = []credentialcomposer.CredentialComposer{cc}
+	}, func(t *testing.T, credBuilder *credtemplate.Builder) {
+		_, err := credBuilder.BuildAgentX509SVIDTemplate(ctx, credtemplate.AgentX509SVIDParams{
+			ParentChain: parentChain,
+			PublicKey:   publicKey,
+			SPIFFEID:    agentID,
+			Agent:       node,
+		})
+		require.NoError(t, err)
+
+		_, err = credBuilder.BuildWorkloadX509SVIDTemplate(ctx, credtemplate.WorkloadX509SVIDParams{
+			ParentChain: parentChain,
+			PublicKey:   publicKey,
+			SPIFFEID:    workloadID,
+			Agent:       node,
+		})
+		require.NoError(t, err)
+
+		_, err = credBuilder.BuildWorkloadJWTSVIDClaims(ctx, credtemplate.WorkloadJWTSVIDParams{
+			SPIFFEID: workloadID,
+			Audience: []string{"AUDIENCE"},
+			Agent:    node,
+		})
+		require.NoError(t, err)
+
+		require.Equal(t, []*credentialcomposer.Agent{node, node, node}, cc.nodes)
+	})
+}
+
+type recordingCC struct {
+	fakeCC
+	nodes []*credentialcomposer.Agent
+}
+
+func (cc *recordingCC) ComposeAgentX509SVID(_ context.Context, _ spiffeid.ID, _ crypto.PublicKey, node *credentialcomposer.Agent, attributes credentialcomposer.X509SVIDAttributes) (credentialcomposer.X509SVIDAttributes, error) {
+	cc.nodes = append(cc.nodes, node)
+	return attributes, nil
+}
+
+func (cc *recordingCC) ComposeWorkloadX509SVID(_ context.Context, _ spiffeid.ID, _ crypto.PublicKey, node *credentialcomposer.Agent, attributes credentialcomposer.X509SVIDAttributes) (credentialcomposer.X509SVIDAttributes, error) {
+	cc.nodes = append(cc.nodes, node)
+	return attributes, nil
+}
+
+func (cc *recordingCC) ComposeWorkloadJWTSVID(_ context.Context, _ spiffeid.ID, node *credentialcomposer.Agent, attributes credentialcomposer.JWTSVIDAttributes) (credentialcomposer.JWTSVIDAttributes, error) {
+	cc.nodes = append(cc.nodes, node)
+	return attributes, nil
 }

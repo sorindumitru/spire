@@ -558,3 +558,30 @@ func BenchmarkEntryLookup(b *testing.B) {
 		}
 	}
 }
+
+func TestGetAgentSelectors(t *testing.T) {
+	cache := NewCache(clock.NewMock(t), "domain.test")
+
+	_, ok := cache.GetAgentSelectors(agent1)
+	require.False(t, ok)
+
+	cache.UpdateAgent(agent1.String(), now.Add(time.Hour), []*types.Selector{
+		{Type: "b", Value: "2"},
+		{Type: "a", Value: "2"},
+		{Type: "a", Value: "1"},
+	})
+	selectors, ok := cache.GetAgentSelectors(agent1)
+	require.True(t, ok)
+	expected := []*types.Selector{
+		{Type: "a", Value: "1"},
+		{Type: "a", Value: "2"},
+		{Type: "b", Value: "2"},
+	}
+	spiretest.RequireProtoListEqual(t, expected, selectors)
+
+	// Mutating the result does not affect the cache.
+	selectors[0].Value = "changed"
+	selectors, ok = cache.GetAgentSelectors(agent1)
+	require.True(t, ok)
+	spiretest.RequireProtoListEqual(t, expected, selectors)
+}

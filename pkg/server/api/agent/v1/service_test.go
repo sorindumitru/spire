@@ -24,8 +24,10 @@ import (
 	"github.com/spiffe/spire/pkg/server/api/middleware"
 	"github.com/spiffe/spire/pkg/server/api/rpccontext"
 	"github.com/spiffe/spire/pkg/server/datastore"
+	"github.com/spiffe/spire/pkg/server/plugin/credentialcomposer"
 	"github.com/spiffe/spire/proto/spire/common"
 	"github.com/spiffe/spire/test/clock"
+	"github.com/spiffe/spire/test/fakes/fakecredentialcomposer"
 	"github.com/spiffe/spire/test/fakes/fakedatastore"
 	"github.com/spiffe/spire/test/fakes/fakeserverca"
 	"github.com/spiffe/spire/test/fakes/fakeservercatalog"
@@ -2122,6 +2124,42 @@ func TestRenewAgent(t *testing.T) {
 			expectMsg:  "failed to fetch agent: some error",
 		},
 		{
+			name:       "failed to get agent selectors",
+			createNode: cloneAttestedNode(defaultNode),
+			dsError: []error{
+				nil,
+				errors.New("some error"),
+			},
+			expectLogs: []spiretest.LogEntry{
+				renewingMessage,
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Failed to get agent selectors",
+					Data: logrus.Fields{
+						logrus.ErrorKey: "failed to get node selectors: some error",
+					},
+				},
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:        "error",
+						telemetry.Type:          "audit",
+						telemetry.Csr:           csrHash,
+						telemetry.StatusCode:    "Internal",
+						telemetry.StatusMessage: "failed to get agent selectors: failed to get node selectors: some error",
+					},
+				},
+			},
+			req: &agentv1.RenewAgentRequest{
+				Params: &agentv1.AgentX509SVIDParams{
+					Csr: csr,
+				},
+			},
+			expectCode: codes.Internal,
+			expectMsg:  "failed to get agent selectors: failed to get node selectors: some error",
+		},
+		{
 			name:       "can reattest instead",
 			createNode: reattestableNode,
 			expectLogs: []spiretest.LogEntry{
@@ -2219,6 +2257,60 @@ func TestRenewAgent(t *testing.T) {
 			spiretest.AssertLogs(t, test.logHook.AllEntries(), tt.expectLogs)
 		})
 	}
+}
+
+func TestAgentPassedToCredentialComposer(t *testing.T) {
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, testKey)
+	require.NoError(t, err)
+
+	cc := &fakecredentialcomposer.Recorder{}
+	test := setupServiceTest(t, 0, false, func(c *agent.Config) {
+		c.ServerCA = fakeserverca.New(t, td, &fakeserverca.Options{
+			CredentialComposers: []credentialcomposer.CredentialComposer{cc},
+		})
+	})
+	defer test.Cleanup()
+	test.setupAttestor(t)
+	test.rateLimiter.count = 1
+
+	t.Run("AttestAgent", func(t *testing.T) {
+		stream, err := test.client.AttestAgent(ctx)
+		require.NoError(t, err)
+		_, err = attest(t, stream, getAttestAgentRequest("test_type", []byte("payload_selector_dups"), csr))
+		require.NoError(t, err)
+
+		nodes := cc.AgentX509SVIDNodes()
+		require.Len(t, nodes, 1)
+		require.Equal(t, spiffeid.RequireFromPath(td, "/spire/agent/test_type/id_selector_dups"), nodes[0].ID)
+		spiretest.AssertProtoListEqual(t, []*types.Selector{
+			{Type: "test_type", Value: "A"},
+			{Type: "test_type", Value: "B"},
+			{Type: "test_type", Value: "C"},
+			{Type: "test_type", Value: "D"},
+		}, nodes[0].Selectors)
+	})
+
+	t.Run("RenewAgent", func(t *testing.T) {
+		_, err := test.ds.CreateAttestedNode(ctx, &common.AttestedNode{
+			SpiffeId:            agentID.String(),
+			AttestationDataType: "t",
+			CertNotAfter:        12345,
+			CertSerialNumber:    "6789",
+		})
+		require.NoError(t, err)
+		require.NoError(t, test.ds.SetNodeSelectors(ctx, agentID.String(), []*common.Selector{{Type: "t", Value: "v"}}))
+
+		test.withCallerID = true
+		_, err = test.client.RenewAgent(ctx, &agentv1.RenewAgentRequest{
+			Params: &agentv1.AgentX509SVIDParams{Csr: csr},
+		})
+		require.NoError(t, err)
+
+		nodes := cc.AgentX509SVIDNodes()
+		require.Len(t, nodes, 1)
+		require.Equal(t, agentID, nodes[0].ID)
+		spiretest.AssertProtoListEqual(t, []*types.Selector{{Type: "t", Value: "v"}}, nodes[0].Selectors)
+	})
 }
 
 func TestPostStatus(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
 	credentialcomposerv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/plugin/server/credentialcomposer/v1"
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/server/plugin/credentialcomposer"
@@ -41,6 +42,20 @@ var (
 		},
 	}
 
+	agent = &credentialcomposer.Agent{
+		ID: spiffeid.RequireFromString("spiffe://domain.test/spire/agent/node"),
+		Selectors: []*types.Selector{
+			{Type: "type1", Value: "value1"},
+			{Type: "type2", Value: "value2"},
+		},
+	}
+	agentV1 = &credentialcomposerv1.Agent{
+		SpiffeId: "spiffe://domain.test/spire/agent/node",
+		Selectors: []*credentialcomposerv1.Selector{
+			{Type: "type1", Value: "value1"},
+			{Type: "type2", Value: "value2"},
+		},
+	}
 	subject1v1 = &credentialcomposerv1.DistinguishedName{
 		Country:            []string{"C1"},
 		Organization:       []string{"O1"},
@@ -406,6 +421,7 @@ func TestV1ComposeAgentX509SVID(t *testing.T) {
 
 		idIn            spiffeid.ID
 		publicKeyIn     crypto.PublicKey
+		nodeIn          *credentialcomposer.Agent
 		attributesIn    credentialcomposer.X509SVIDAttributes
 		expectRequestIn *credentialcomposerv1.ComposeAgentX509SVIDRequest
 
@@ -460,6 +476,27 @@ func TestV1ComposeAgentX509SVID(t *testing.T) {
 			expectRequestIn: &credentialcomposerv1.ComposeAgentX509SVIDRequest{
 				SpiffeId:  id.String(),
 				PublicKey: publicKeyBytes,
+				Attributes: &credentialcomposerv1.X509SVIDAttributes{
+					Subject: subject1v1,
+				},
+			},
+			responseOut: &credentialcomposerv1.ComposeAgentX509SVIDResponse{},
+			expectAttributesOut: credentialcomposer.X509SVIDAttributes{
+				Subject: subject1,
+			},
+		},
+		{
+			test:        "attested node is passed",
+			idIn:        id,
+			publicKeyIn: publicKey,
+			nodeIn:      agent,
+			attributesIn: credentialcomposer.X509SVIDAttributes{
+				Subject: subject1,
+			},
+			expectRequestIn: &credentialcomposerv1.ComposeAgentX509SVIDRequest{
+				SpiffeId:  id.String(),
+				PublicKey: publicKeyBytes,
+				Agent:     agentV1,
 				Attributes: &credentialcomposerv1.X509SVIDAttributes{
 					Subject: subject1v1,
 				},
@@ -568,7 +605,7 @@ func TestV1ComposeAgentX509SVID(t *testing.T) {
 		t.Run(tt.test, func(t *testing.T) {
 			plugin := &fakeV1Plugin{err: tt.pluginErr, composeAgentX509SVIDResponseOut: tt.responseOut}
 			cc := loadV1Plugin(t, plugin)
-			attributesOut, err := cc.ComposeAgentX509SVID(context.Background(), tt.idIn, tt.publicKeyIn, tt.attributesIn)
+			attributesOut, err := cc.ComposeAgentX509SVID(context.Background(), tt.idIn, tt.publicKeyIn, tt.nodeIn, tt.attributesIn)
 			if tt.expectCode != codes.OK {
 				spiretest.RequireGRPCStatusContains(t, err, tt.expectCode, tt.expectMessage)
 				return
@@ -588,6 +625,7 @@ func TestV1ComposeWorkloadX509SVID(t *testing.T) {
 
 		idIn            spiffeid.ID
 		publicKeyIn     crypto.PublicKey
+		nodeIn          *credentialcomposer.Agent
 		attributesIn    credentialcomposer.X509SVIDAttributes
 		expectRequestIn *credentialcomposerv1.ComposeWorkloadX509SVIDRequest
 
@@ -642,6 +680,27 @@ func TestV1ComposeWorkloadX509SVID(t *testing.T) {
 			expectRequestIn: &credentialcomposerv1.ComposeWorkloadX509SVIDRequest{
 				SpiffeId:  id.String(),
 				PublicKey: publicKeyBytes,
+				Attributes: &credentialcomposerv1.X509SVIDAttributes{
+					Subject: subject1v1,
+				},
+			},
+			responseOut: &credentialcomposerv1.ComposeWorkloadX509SVIDResponse{},
+			expectAttributesOut: credentialcomposer.X509SVIDAttributes{
+				Subject: subject1,
+			},
+		},
+		{
+			test:        "attested node is passed",
+			idIn:        id,
+			publicKeyIn: publicKey,
+			nodeIn:      agent,
+			attributesIn: credentialcomposer.X509SVIDAttributes{
+				Subject: subject1,
+			},
+			expectRequestIn: &credentialcomposerv1.ComposeWorkloadX509SVIDRequest{
+				SpiffeId:  id.String(),
+				PublicKey: publicKeyBytes,
+				Agent:     agentV1,
 				Attributes: &credentialcomposerv1.X509SVIDAttributes{
 					Subject: subject1v1,
 				},
@@ -750,7 +809,7 @@ func TestV1ComposeWorkloadX509SVID(t *testing.T) {
 		t.Run(tt.test, func(t *testing.T) {
 			plugin := &fakeV1Plugin{err: tt.pluginErr, composeWorkloadX509SVIDResponseOut: tt.responseOut}
 			cc := loadV1Plugin(t, plugin)
-			attributesOut, err := cc.ComposeWorkloadX509SVID(context.Background(), tt.idIn, tt.publicKeyIn, tt.attributesIn)
+			attributesOut, err := cc.ComposeWorkloadX509SVID(context.Background(), tt.idIn, tt.publicKeyIn, tt.nodeIn, tt.attributesIn)
 			if tt.expectCode != codes.OK {
 				spiretest.RequireGRPCStatusContains(t, err, tt.expectCode, tt.expectMessage)
 				return
@@ -769,6 +828,7 @@ func TestV1ComposeWorkloadJWTSVID(t *testing.T) {
 		pluginErr error
 
 		idIn            spiffeid.ID
+		nodeIn          *credentialcomposer.Agent
 		attributesIn    credentialcomposer.JWTSVIDAttributes
 		expectRequestIn *credentialcomposerv1.ComposeWorkloadJWTSVIDRequest
 
@@ -813,6 +873,21 @@ func TestV1ComposeWorkloadJWTSVID(t *testing.T) {
 			expectAttributesOut: credentialcomposer.JWTSVIDAttributes{Claims: map[string]any{"ORIGINAL_KEY": "ORIGINAL_VALUE"}},
 		},
 		{
+			test:         "attested node is passed",
+			idIn:         id,
+			nodeIn:       agent,
+			attributesIn: credentialcomposer.JWTSVIDAttributes{Claims: map[string]any{"ORIGINAL_KEY": "ORIGINAL_VALUE"}},
+			expectRequestIn: &credentialcomposerv1.ComposeWorkloadJWTSVIDRequest{
+				SpiffeId: id.String(),
+				Agent:    agentV1,
+				Attributes: &credentialcomposerv1.JWTSVIDAttributes{
+					Claims: &structpb.Struct{Fields: map[string]*structpb.Value{"ORIGINAL_KEY": structpb.NewStringValue("ORIGINAL_VALUE")}},
+				},
+			},
+			responseOut:         &credentialcomposerv1.ComposeWorkloadJWTSVIDResponse{},
+			expectAttributesOut: credentialcomposer.JWTSVIDAttributes{Claims: map[string]any{"ORIGINAL_KEY": "ORIGINAL_VALUE"}},
+		},
+		{
 			test:         "attributes unchanged if plugin does not respond with attributes",
 			idIn:         id,
 			attributesIn: credentialcomposer.JWTSVIDAttributes{Claims: map[string]any{"ORIGINAL_KEY": "ORIGINAL_VALUE"}},
@@ -846,7 +921,7 @@ func TestV1ComposeWorkloadJWTSVID(t *testing.T) {
 		t.Run(tt.test, func(t *testing.T) {
 			plugin := &fakeV1Plugin{err: tt.pluginErr, composeWorkloadJWTSVIDResponseOut: tt.responseOut}
 			cc := loadV1Plugin(t, plugin)
-			attributesOut, err := cc.ComposeWorkloadJWTSVID(context.Background(), tt.idIn, tt.attributesIn)
+			attributesOut, err := cc.ComposeWorkloadJWTSVID(context.Background(), tt.idIn, tt.nodeIn, tt.attributesIn)
 			if tt.expectCode != codes.OK {
 				spiretest.RequireGRPCStatusContains(t, err, tt.expectCode, tt.expectMessage)
 				return

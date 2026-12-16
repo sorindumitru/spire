@@ -49,7 +49,7 @@ func (v1 V1) ComposeServerX509SVID(ctx context.Context, attributes X509SVIDAttri
 	return v1.handleX509SVIDAttributesResponse(attributes, resp, err)
 }
 
-func (v1 V1) ComposeAgentX509SVID(ctx context.Context, id spiffeid.ID, publicKey crypto.PublicKey, attributes X509SVIDAttributes) (X509SVIDAttributes, error) {
+func (v1 V1) ComposeAgentX509SVID(ctx context.Context, id spiffeid.ID, publicKey crypto.PublicKey, node *Agent, attributes X509SVIDAttributes) (X509SVIDAttributes, error) {
 	if id.IsZero() {
 		return X509SVIDAttributes{}, v1.Error(codes.Internal, "invalid agent ID: empty")
 	}
@@ -67,11 +67,12 @@ func (v1 V1) ComposeAgentX509SVID(ctx context.Context, id spiffeid.ID, publicKey
 		Attributes: attributesIn,
 		SpiffeId:   id.String(),
 		PublicKey:  publicKeyBytes,
+		Agent:      agentToV1(node),
 	})
 	return v1.handleX509SVIDAttributesResponse(attributes, resp, err)
 }
 
-func (v1 V1) ComposeWorkloadX509SVID(ctx context.Context, id spiffeid.ID, publicKey crypto.PublicKey, attributes X509SVIDAttributes) (X509SVIDAttributes, error) {
+func (v1 V1) ComposeWorkloadX509SVID(ctx context.Context, id spiffeid.ID, publicKey crypto.PublicKey, node *Agent, attributes X509SVIDAttributes) (X509SVIDAttributes, error) {
 	if id.IsZero() {
 		return X509SVIDAttributes{}, v1.Error(codes.Internal, "invalid workload ID: empty")
 	}
@@ -89,11 +90,12 @@ func (v1 V1) ComposeWorkloadX509SVID(ctx context.Context, id spiffeid.ID, public
 		Attributes: attributesIn,
 		SpiffeId:   id.String(),
 		PublicKey:  publicKeyBytes,
+		Agent:      agentToV1(node),
 	})
 	return v1.handleX509SVIDAttributesResponse(attributes, resp, err)
 }
 
-func (v1 V1) ComposeWorkloadJWTSVID(ctx context.Context, id spiffeid.ID, attributes JWTSVIDAttributes) (JWTSVIDAttributes, error) {
+func (v1 V1) ComposeWorkloadJWTSVID(ctx context.Context, id spiffeid.ID, node *Agent, attributes JWTSVIDAttributes) (JWTSVIDAttributes, error) {
 	if id.IsZero() {
 		return JWTSVIDAttributes{}, v1.Error(codes.Internal, "invalid workload ID: empty")
 	}
@@ -104,8 +106,26 @@ func (v1 V1) ComposeWorkloadJWTSVID(ctx context.Context, id spiffeid.ID, attribu
 	resp, err := v1.CredentialComposerPluginClient.ComposeWorkloadJWTSVID(ctx, &credentialcomposerv1.ComposeWorkloadJWTSVIDRequest{
 		SpiffeId:   id.String(),
 		Attributes: attributesIn,
+		Agent:      agentToV1(node),
 	})
 	return v1.handleJWTSVIDAttributesResponse(attributes, resp, err)
+}
+
+func agentToV1(node *Agent) *credentialcomposerv1.Agent {
+	if node == nil {
+		return nil
+	}
+	selectors := make([]*credentialcomposerv1.Selector, 0, len(node.Selectors))
+	for _, s := range node.Selectors {
+		selectors = append(selectors, &credentialcomposerv1.Selector{
+			Type:  s.Type,
+			Value: s.Value,
+		})
+	}
+	return &credentialcomposerv1.Agent{
+		SpiffeId:  node.ID.String(),
+		Selectors: selectors,
+	}
 }
 
 func (v1 V1) handleX509CAAttributesResponse(attributes X509CAAttributes, resp x509CAAttributesResponseV1, respErr error) (_ X509CAAttributes, err error) {

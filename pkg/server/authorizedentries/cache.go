@@ -115,6 +115,19 @@ func (c *Cache) GetAuthorizedEntries(agentID spiffeid.ID) []api.ReadOnlyEntry {
 	return records
 }
 
+// GetAgentSelectors returns the selectors of the agent. It returns false if
+// the agent is not in the cache.
+func (c *Cache) GetAgentSelectors(agentID spiffeid.ID) ([]*types.Selector, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	agent, ok := c.agentsByID[agentID.String()]
+	if !ok {
+		return nil, false
+	}
+	return agent.Selectors.toProto(), true
+}
+
 func (c *Cache) UpdateEntry(entry *types.Entry) {
 	// Ensure that the trust domain of the entry matches the expected trust domain.
 	// This allows us to use only the path component as a key in maps.

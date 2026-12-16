@@ -1,6 +1,9 @@
 package authorizedentries
 
 import (
+	"cmp"
+	"slices"
+
 	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
 )
 
@@ -12,6 +15,18 @@ func selectorSetFromProto(selectors []*types.Selector) selectorSet {
 		set[Selector{Type: selector.Type, Value: selector.Value}] = struct{}{}
 	}
 	return set
+}
+
+// toProto returns the selectors sorted by type and value.
+func (set selectorSet) toProto() []*types.Selector {
+	selectors := make([]*types.Selector, 0, len(set))
+	for s := range set {
+		selectors = append(selectors, &types.Selector{Type: s.Type, Value: s.Value})
+	}
+	slices.SortFunc(selectors, func(a, b *types.Selector) int {
+		return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.Value, b.Value))
+	})
+	return selectors
 }
 
 // Returns true if sub is a subset of whole

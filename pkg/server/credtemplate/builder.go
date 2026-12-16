@@ -92,6 +92,8 @@ type AgentX509SVIDParams struct {
 	PublicKey     crypto.PublicKey
 	SPIFFEID      spiffeid.ID
 	ExpirationCap time.Time
+	// Agent on whose behalf the SVID is minted, if any.
+	Agent *credentialcomposer.Agent
 }
 
 type WorkloadX509SVIDParams struct {
@@ -102,6 +104,8 @@ type WorkloadX509SVIDParams struct {
 	TTL           time.Duration
 	Subject       pkix.Name
 	ExpirationCap time.Time
+	// Agent on whose behalf the SVID is minted, if any.
+	Agent *credentialcomposer.Agent
 }
 
 type WorkloadJWTSVIDParams struct {
@@ -112,6 +116,8 @@ type WorkloadJWTSVIDParams struct {
 	// IncludeJTI, when true, causes the issued JWT-SVID to include a unique "jti"
 	// (JWT ID) claim, making each token individually auditable.
 	IncludeJTI bool
+	// Agent on whose behalf the SVID is minted, if any.
+	Agent *credentialcomposer.Agent
 }
 
 type WorkloadWITSVIDParams struct {
@@ -287,7 +293,7 @@ func (b *Builder) BuildAgentX509SVIDTemplate(ctx context.Context, params AgentX5
 	}
 
 	for _, cc := range b.config.CredentialComposers {
-		attributes, err := cc.ComposeAgentX509SVID(ctx, params.SPIFFEID, params.PublicKey, x509SVIDAttributesFromTemplate(tmpl))
+		attributes, err := cc.ComposeAgentX509SVID(ctx, params.SPIFFEID, params.PublicKey, params.Agent, x509SVIDAttributesFromTemplate(tmpl))
 		if err != nil {
 			return nil, err
 		}
@@ -318,7 +324,7 @@ func (b *Builder) BuildWorkloadX509SVIDTemplate(ctx context.Context, params Work
 	}
 
 	for _, cc := range b.config.CredentialComposers {
-		attributes, err := cc.ComposeWorkloadX509SVID(ctx, params.SPIFFEID, params.PublicKey, x509SVIDAttributesFromTemplate(tmpl))
+		attributes, err := cc.ComposeWorkloadX509SVID(ctx, params.SPIFFEID, params.PublicKey, params.Agent, x509SVIDAttributesFromTemplate(tmpl))
 		if err != nil {
 			return nil, err
 		}
@@ -371,7 +377,7 @@ func (b *Builder) BuildWorkloadJWTSVIDClaims(ctx context.Context, params Workloa
 
 	for _, cc := range b.config.CredentialComposers {
 		var err error
-		attributes, err = cc.ComposeWorkloadJWTSVID(ctx, params.SPIFFEID, attributes)
+		attributes, err = cc.ComposeWorkloadJWTSVID(ctx, params.SPIFFEID, params.Agent, attributes)
 		if err != nil {
 			return nil, err
 		}

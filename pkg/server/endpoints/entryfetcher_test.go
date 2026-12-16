@@ -15,6 +15,7 @@ import (
 	"github.com/spiffe/spire/proto/spire/common"
 	"github.com/spiffe/spire/test/clock"
 	"github.com/spiffe/spire/test/fakes/fakedatastore"
+	"github.com/spiffe/spire/test/spiretest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -275,4 +276,28 @@ func setupExpectedEntriesData(t *testing.T, agentID spiffeid.ID) []*types.Entry 
 	expected, err := api.RegistrationEntriesToProto(entries)
 	require.NoError(t, err)
 	return expected
+}
+
+func TestAuthorizedEntryFetcherWithFullCacheLookupAgentSelectors(t *testing.T) {
+	ctx := context.Background()
+	log, _ := test.NewNullLogger()
+	clk := clock.NewMock(t)
+	ds := fakedatastore.New(t)
+
+	buildCache := func(context.Context) (entrycache.Cache, error) {
+		return newStaticEntryCache(nil), nil
+	}
+	ef, err := NewAuthorizedEntryFetcherWithFullCache(ctx, buildCache, log, clk, ds, defaultCacheReloadInterval, defaultPruneEventsOlderThan)
+	require.NoError(t, err)
+
+	agentID := spiffeid.RequireFromPath(trustDomain, "/agent")
+	require.NoError(t, ds.SetNodeSelectors(ctx, agentID.String(), []*common.Selector{{Type: "test", Value: "value"}}))
+
+	selectors, err := ef.LookupAgentSelectors(ctx, agentID)
+	require.NoError(t, err)
+	spiretest.RequireProtoListEqual(t, []*types.Selector{{Type: "test", Value: "value"}}, selectors)
+
+	ds.SetNextError(errors.New("oh no"))
+	_, err = ef.LookupAgentSelectors(ctx, agentID)
+	require.EqualError(t, err, "oh no")
 }

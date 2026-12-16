@@ -5221,6 +5221,10 @@ type entryFetcher struct {
 	entries []*types.Entry
 }
 
+func (f *entryFetcher) LookupAgentSelectors(context.Context, spiffeid.ID) ([]*types.Selector, error) {
+	return nil, nil
+}
+
 func (f *entryFetcher) LookupAuthorizedEntries(ctx context.Context, agentID spiffeid.ID, _ map[string]struct{}) (map[string]api.ReadOnlyEntry, error) {
 	entries, err := f.FetchAuthorizedEntries(ctx, agentID)
 	if err != nil {

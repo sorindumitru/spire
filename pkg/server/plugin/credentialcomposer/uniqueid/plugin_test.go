@@ -47,7 +47,7 @@ func TestPlugin(t *testing.T) {
 	t.Run("ComposeAgentX509SVID", func(t *testing.T) {
 		t.Run("attributes unchanged", func(t *testing.T) {
 			want := credentialcomposer.X509SVIDAttributes{}
-			got, err := cc.ComposeAgentX509SVID(ctx, id1, key.Public(), want)
+			got, err := cc.ComposeAgentX509SVID(ctx, id1, key.Public(), nil, want)
 			require.NoError(t, err)
 			assert.Equal(t, want, got)
 		})
@@ -57,7 +57,7 @@ func TestPlugin(t *testing.T) {
 		t.Run("appended to subject without unique ID", func(t *testing.T) {
 			want := credentialcomposer.X509SVIDAttributes{}
 
-			got, err := cc.ComposeWorkloadX509SVID(ctx, id1, key.Public(), want)
+			got, err := cc.ComposeWorkloadX509SVID(ctx, id1, key.Public(), nil, want)
 
 			// The plugin should add the unique ID attribute
 			want.Subject.ExtraNames = append(want.Subject.ExtraNames, x509svid.UniqueIDAttribute(id1))
@@ -75,7 +75,7 @@ func TestPlugin(t *testing.T) {
 				},
 			}
 
-			got, err := cc.ComposeWorkloadX509SVID(ctx, id2, key.Public(), want)
+			got, err := cc.ComposeWorkloadX509SVID(ctx, id2, key.Public(), nil, want)
 
 			// The plugin should replace the unique ID attribute
 			want.Subject.ExtraNames[0] = x509svid.UniqueIDAttribute(id2)
@@ -88,7 +88,7 @@ func TestPlugin(t *testing.T) {
 	t.Run("ComposeWorkloadJWTSVID", func(t *testing.T) {
 		t.Run("attributes unchanged", func(t *testing.T) {
 			want := credentialcomposer.JWTSVIDAttributes{Claims: map[string]any{"sub": id1.String()}}
-			got, err := cc.ComposeWorkloadJWTSVID(ctx, id1, want)
+			got, err := cc.ComposeWorkloadJWTSVID(ctx, id1, nil, want)
 			require.NoError(t, err)
 			assert.Equal(t, want, got)
 		})

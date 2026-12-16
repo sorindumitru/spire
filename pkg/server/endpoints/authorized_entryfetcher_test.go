@@ -10,6 +10,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
 	"github.com/spiffe/spire/pkg/common/idutil"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/server/api"
@@ -20,6 +21,7 @@ import (
 	"github.com/spiffe/spire/test/clock"
 	"github.com/spiffe/spire/test/fakes/fakedatastore"
 	"github.com/spiffe/spire/test/fakes/fakemetrics"
+	"github.com/spiffe/spire/test/spiretest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -1649,4 +1651,52 @@ func compareEntries(t *testing.T, authorizedEntries []api.ReadOnlyEntry, entries
 		require.Contains(t, entryIDs, entry.EntryId)
 		require.Contains(t, spiffeIDs, entry.SpiffeId)
 	}
+}
+
+func TestAuthorizedEntryFetcherEventsLookupAgentSelectors(t *testing.T) {
+	ctx := context.Background()
+	log, _ := test.NewNullLogger()
+	clk := clock.NewMock(t)
+	ds := fakedatastore.New(t)
+
+	nodeCache, err := nodecache.New(ctx, log, ds, clk, false, true)
+	require.NoError(t, err)
+
+	ef, err := NewAuthorizedEntryFetcherEvents(ctx, "example.org", AuthorizedEntryFetcherEventsConfig{
+		log:                     log,
+		metrics:                 fakemetrics.New(),
+		clk:                     clk,
+		nodeCache:               nodeCache,
+		ds:                      ds,
+		cacheReloadInterval:     defaultCacheReloadInterval,
+		fullCacheReloadInterval: defaultFullCacheReloadInterval,
+		pruneEventsOlderThan:    defaultPruneEventsOlderThan,
+		eventTimeout:            defaultEventTimeout,
+	})
+	require.NoError(t, err)
+
+	agentID := spiffeid.RequireFromString("spiffe://example.org/myagent")
+	_, err = ds.CreateAttestedNode(ctx, &common.AttestedNode{
+		SpiffeId:     agentID.String(),
+		CertNotAfter: clk.Now().Add(5 * time.Hour).Unix(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, ds.SetNodeSelectors(ctx, agentID.String(), []*common.Selector{{Type: "test", Value: "original"}}))
+
+	// Not cached yet; falls back to the datastore.
+	selectors, err := ef.LookupAgentSelectors(ctx, agentID)
+	require.NoError(t, err)
+	spiretest.RequireProtoListEqual(t, []*types.Selector{{Type: "test", Value: "original"}}, selectors)
+
+	require.NoError(t, ef.updateCache(ctx))
+	require.NoError(t, ds.SetNodeSelectors(ctx, agentID.String(), []*common.Selector{{Type: "test", Value: "updated"}}))
+
+	// Served from the cache until it is updated.
+	selectors, err = ef.LookupAgentSelectors(ctx, agentID)
+	require.NoError(t, err)
+	spiretest.RequireProtoListEqual(t, []*types.Selector{{Type: "test", Value: "original"}}, selectors)
+
+	ds.SetNextError(errors.New("oh no"))
+	_, err = ef.LookupAgentSelectors(ctx, spiffeid.RequireFromString("spiffe://example.org/unknown"))
+	require.EqualError(t, err, "oh no")
 }
